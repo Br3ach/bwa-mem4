@@ -1947,6 +1947,41 @@ fn spawn_reader<B: Send + 'static>(
     )
 }
 
+type SeBatch = (Vec<Record>, u64);
+
+enum StartedReader {
+    Paired(
+        std::sync::mpsc::Receiver<PeBatch>,
+        std::thread::JoinHandle<anyhow::Result<()>>,
+    ),
+    Single(
+        std::sync::mpsc::Receiver<SeBatch>,
+        std::thread::JoinHandle<anyhow::Result<()>>,
+    ),
+}
+
+fn start_input_reader(args: &MemArgs, paired: bool, k_batch: usize) -> StartedReader {
+    if paired {
+        let (rx, handle) = spawn_reader(pe_read_batches(
+            args.reads.clone(),
+            args.reads2.clone(),
+            k_batch,
+        ));
+        StartedReader::Paired(rx, handle)
+    } else {
+        let (rx, handle) = spawn_reader(se_read_batches(args.reads.clone(), k_batch));
+        StartedReader::Single(rx, handle)
+    }
+}
+
+/// Whether every active read input is a regular file and therefore safe to open before startup
+/// validation finishes. Missing paths are deferred so their normal reader error remains intact.
+fn inputs_are_regular_files(args: &MemArgs) -> bool {
+    std::iter::once(args.reads.as_path())
+        .chain(args.reads2.as_deref())
+        .all(|path| path != Path::new("-") && std::fs::metadata(path).is_ok_and(|m| m.is_file()))
+}
+
 /// Whether the pipeline holds a second batch in flight, deciding it once for the process.
 ///
 /// Off unless `BWA4_BATCH_OVERLAP` is set. The second batch is worth at most ~1% of wall (within
@@ -2305,10 +2340,154 @@ fn same_file(
     }
 }
 
-/// Refuse an existing `-o` that is one of the read inputs before any output path can truncate it.
-/// This prevents accidental aliases in a stable filesystem namespace. It does not synchronize with
-/// another process replacing either path between this check and the later open.
-fn reject_output_read_alias(args: &MemArgs) -> anyhow::Result<()> {
+fn index_sibling(prefix: &Path, ext: &str) -> PathBuf {
+    let mut path = prefix.as_os_str().to_owned();
+    path.push(".");
+    path.push(ext);
+    PathBuf::from(path)
+}
+
+/// Index files that this invocation will read, may create, or should preserve after output
+/// preflight. The boolean says whether a metadata error is itself fatal to this invocation.
+fn protected_index_paths(args: &MemArgs) -> Vec<(PathBuf, bool)> {
+    if let Some(preset) = args
+        .read_type
+        .as_deref()
+        .and_then(crate::cmd_longread::preset_for)
+    {
+        let mut paths = vec![
+            (
+                crate::cmd_longread::mmi_path(&args.index_prefix, preset),
+                false,
+            ),
+            (
+                // Long-read mapping does not read ALT metadata, but it shares the index namespace.
+                // Output here would silently change a later short-read ALT-aware run.
+                index_sibling(&args.index_prefix, "alt"),
+                false,
+            ),
+        ];
+        // Protect every resolver candidate, including absent candidates with higher priority than
+        // the current FASTA. Creating output at one would make the second lookup inside the mapper
+        // select that new empty SAM file instead of the reference preflight inspected.
+        paths.extend(
+            crate::cmd_longread::reference_candidates(&args.index_prefix)
+                .into_iter()
+                .map(|path| (path, false)),
+        );
+        return paths;
+    }
+
+    let (metadata_prefix, fm_prefix, extra_pac) = if args.meth.is_some() {
+        let (orig, seed) = meth_index_prefixes(&args.index_prefix);
+        (orig.clone(), seed, Some(index_sibling(&orig, "pac")))
+    } else {
+        (args.index_prefix.clone(), args.index_prefix.clone(), None)
+    };
+    let mut paths = vec![
+        // The source FASTA is not read by short-read alignment, but preserve it when it is present
+        // and inspectable. A relocated `index -p` bundle remains valid without this path.
+        (metadata_prefix.clone(), false),
+        (index_sibling(&metadata_prefix, "ann"), true),
+        (index_sibling(&metadata_prefix, "amb"), true),
+        (index_sibling(&fm_prefix, "bwt.2bit.64"), true),
+        (index_sibling(&fm_prefix, "pac"), true),
+        // Reserved even under `-j`: using the sidecar as output would silently change a later
+        // ALT-aware run. It also must be reserved while absent, because absence is valid input.
+        (index_sibling(&metadata_prefix, "alt"), !args.ignore_alt),
+    ];
+    if let Some(path) = extra_pac {
+        paths.push((path, true));
+    }
+    paths
+}
+
+/// Resolve the final target of an existing path or the canonical parent plus final name of an
+/// absent path. Following a dangling final symlink matters because `File::create` follows it and can
+/// therefore create a reserved sidecar or long-read cache under another spelling.
+fn output_target(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    // Linux permits 40 followed symbolic links. The extra iteration checks the final non-link
+    // target after following the 40th one, while a 41st link still falls through to the error.
+    for _ in 0..=40 {
+        match std::fs::canonicalize(&current) {
+            Ok(path) => return Ok(path),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Err(_) => {}
+        }
+        let name = current.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name")
+        })?;
+        let parent = match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let parent = std::fs::canonicalize(parent)?;
+        let candidate = parent.join(name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&candidate)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    parent.join(target)
+                };
+            }
+            Ok(_) => return std::fs::canonicalize(candidate),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("too many symbolic links in output path"))
+}
+
+/// Best-effort equality for output targets, including two absent paths and a dangling final
+/// symlink. Existing files are checked again by identity below, which also catches hard links.
+fn same_output_target(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    let missing =
+        |path: &Path| std::fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let (Ok(left_target), Ok(right_target)) = (output_target(left), output_target(right)) else {
+        return false;
+    };
+    if left_target == right_target {
+        return true;
+    }
+    // On a case-insensitive filesystem two absent final names cannot be distinguished by metadata.
+    // Reserve ASCII case-equivalent spellings conservatively in the same canonical parent. This
+    // also covers `.ALT`, reference extensions and `.MMI` on case-insensitive mounted volumes.
+    let same_parent = match (left_target.parent(), right_target.parent()) {
+        (Some(left_parent), Some(right_parent)) if left_parent == right_parent => true,
+        (Some(left_parent), Some(right_parent)) => {
+            match (
+                std::fs::metadata(left_parent),
+                std::fs::metadata(right_parent),
+            ) {
+                (Ok(left_meta), Ok(right_meta)) => {
+                    same_file(left_parent, &left_meta, right_parent, &right_meta).unwrap_or(false)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    (missing(left) || missing(right))
+        && same_parent
+        && left_target.file_name().is_some_and(|left_name| {
+            right_target.file_name().is_some_and(|right_name| {
+                left_name
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(right_name.as_encoded_bytes())
+            })
+        })
+}
+
+/// Refuse an existing `-o` that aliases an input before anything can truncate it. This prevents
+/// aliases in a stable filesystem namespace. It does not synchronize with another process
+/// replacing either path between this check and the later open.
+fn reject_output_input_alias(args: &MemArgs) -> anyhow::Result<()> {
     let Some(output) = args.output.as_deref() else {
         return Ok(());
     };
@@ -2317,13 +2496,51 @@ fn reject_output_read_alias(args: &MemArgs) -> anyhow::Result<()> {
     } else {
         output.to_path_buf()
     };
+    let long_read = args
+        .read_type
+        .as_deref()
+        .and_then(crate::cmd_longread::preset_for)
+        .is_some();
+    let mut protected = protected_index_paths(args);
+    if !long_read {
+        protected.extend(
+            args.alt_project_exclude_bed
+                .iter()
+                .cloned()
+                .map(|path| (path, true)),
+        );
+    }
+    if !long_read && extension_is(output, "cram") {
+        protected.extend(args.reference.iter().cloned().map(|path| (path, true)));
+    }
+    protected.extend(
+        args.header_insert
+            .iter()
+            .filter(|header| !header.starts_with('@'))
+            .map(|header| (PathBuf::from(header), true)),
+    );
+    if let Some(input) = protected
+        .iter()
+        .map(|(path, _)| path)
+        .find(|input| same_output_target(&effective_output, input))
+    {
+        anyhow::bail!(
+            "-o {}: output is the same file as input {}",
+            output.display(),
+            input.display()
+        );
+    }
+
     let output_meta = match std::fs::metadata(&effective_output) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => anyhow::bail!(
             "-o {}: cannot inspect the existing output: {e}",
             output.display()
         ),
+    };
+    let Some(output_meta) = output_meta else {
+        return Ok(());
     };
 
     for reads in std::iter::once(args.reads.as_path()).chain(args.reads2.as_deref()) {
@@ -2338,6 +2555,26 @@ fn reject_output_read_alias(args: &MemArgs) -> anyhow::Result<()> {
                 "-o {}: output is the same file as the reads input {}",
                 output.display(),
                 reads.display()
+            );
+        }
+    }
+    for (input, metadata_required) in protected {
+        let input_meta = match std::fs::metadata(&input) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) if !metadata_required => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "cannot inspect input {} before opening output",
+                    input.display()
+                )))
+            }
+        };
+        if same_file(&effective_output, &output_meta, &input, &input_meta)? {
+            anyhow::bail!(
+                "-o {}: output is the same file as input {}",
+                output.display(),
+                input.display()
             );
         }
     }
@@ -2371,7 +2608,7 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     if args.smart_pairing && args.reads2.take().is_some() {
         eprintln!("[W::main_mem] when '-p' is in use, the second query file is ignored.");
     }
-    reject_output_read_alias(&args)?;
+    reject_output_input_alias(&args)?;
 
     // ================= Long-read routing, before any bwa work =================
     //
@@ -2513,8 +2750,9 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
 
     // ================= Check the cheap arguments before the index load =================
     //
-    // A bad `-R`/`-H`/`-I` or an unwritable `-o` fails here, not after seconds of index load (bwa
-    // fopens `-o` during getopt).
+    // A bad `-R`/`-H`/`-I` fails here, not after seconds of index load. Output creation is delayed
+    // until the index and its optional ALT metadata have been validated, so those failures cannot
+    // truncate an existing destination or leave a new empty file behind.
     let hdr_parts = extra_header_lines(&args)?;
     // `-I` fixes the insert-size distribution instead of inferring it per batch.
     // `Some` = use these four orientation stats for every batch, `None` = call `mem_pestat` per
@@ -2523,14 +2761,6 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         Some(s) => Some(parse_insert_size(s)?),
         None => None,
     };
-    // The sink. Written to directly for the header below, then MOVED into the pipeline's writer
-    // thread, which is the only thread that touches it afterwards.
-    let mut out = Output::open(args.output.as_deref(), n_threads, args.reference.as_deref())
-        .map_err(|e| match &args.output {
-            Some(path) => anyhow::anyhow!("-o {}: {e}", path.display()),
-            None => e,
-        })?;
-
     // ================= Start reading before loading the index =================
     //
     // The reader opens the FASTQ, inflates it if gzipped and parses records; at the default `-K` on
@@ -2542,17 +2772,12 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     // accumulate batches while the index loads: it fills the queue and blocks. Output is unaffected,
     // since the batches, their order and their base ids are identical either way.
     let paired = args.reads2.is_some() || args.smart_pairing;
-    let (pe_batch_rx, se_batch_rx, reader) = if paired {
-        let (rx, h) = spawn_reader(pe_read_batches(
-            args.reads.clone(),
-            args.reads2.clone(),
-            k_batch,
-        ));
-        (Some(rx), None, h)
-    } else {
-        let (rx, h) = spawn_reader(se_read_batches(args.reads.clone(), k_batch));
-        (None, Some(rx), h)
-    };
+    // A regular file cannot block forever while opening or waiting for a producer. Start those
+    // readers now to retain the input/index overlap. Stdin, FIFOs, devices and sockets start only
+    // after validation and output open, so a later startup error cannot leave a detached reader
+    // consuming caller-owned input or blocked in a public `run` caller.
+    let mut reader =
+        inputs_are_regular_files(&args).then(|| start_input_reader(&args, paired, k_batch));
 
     // ================= Load the index =================
     //
@@ -2601,7 +2826,15 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     if args.verbose.unwrap_or(3) >= 3 && bns.n_alt() > 0 {
         eprintln!("[M::main_mem] read {} ALT contigs", bns.n_alt());
     }
-    let bns = bns;
+    // The sink is opened only after every index component and ALT projection input has loaded.
+    // On successful runs the reader still overlaps the index load above, so this ordering adds no
+    // full-buffer pass and does not remove the existing startup overlap. The sink is written here
+    // for the header, then moved into the pipeline's sole writer thread.
+    let mut out = Output::open(args.output.as_deref(), n_threads, args.reference.as_deref())
+        .map_err(|e| match &args.output {
+            Some(path) => anyhow::anyhow!("-o {}: {e}", path.display()),
+            None => e,
+        })?;
     // Everything resident from here to the end of the run is the index and nothing else, so this is
     // the line that lets `BWA4_STAGE_ALLOC` report a per-batch peak instead of 10 GB of genome on
     // every row. No-op unless that probe is armed.
@@ -2682,18 +2915,27 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         &command_line,
     )?;
+    // Nonregular inputs were deliberately deferred. Start them only after the complete header was
+    // accepted, so a fallible large-header write cannot leave a FIFO reader detached or blocked.
+    // Regular-file readers were already started before index load and remain overlapped as before.
+    let reader = reader
+        .take()
+        .unwrap_or_else(|| start_input_reader(&args, paired, k_batch));
 
     // ================= Dispatch: paired-end leaves here, single-end continues below =================
     //
     // Paired-end when a second file is given, or when `-p` says the one file is interleaved.
-    if args.reads2.is_some() || args.smart_pairing {
+    if paired {
+        let StartedReader::Paired(batch_rx, reader) = reader else {
+            unreachable!("paired input always starts the paired reader")
+        };
         // Cloned so the borrow of `args` ends before `args.reads` is borrowed in the same call.
         // `None` here means `-p`: one interleaved file.
         run_pe(
             &fm,
             &bns,
             &opt,
-            pe_batch_rx.expect("paired branch always has the paired receiver"),
+            batch_rx,
             k_batch,
             out,
             pes0,
@@ -2732,7 +2974,9 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     //
     // The reader for this path was already started above, before the index load; `se_batch_rx` is
     // its receiving half.
-    let batch_rx = se_batch_rx.expect("single-end branch always has the single-end receiver");
+    let StartedReader::Single(batch_rx, reader) = reader else {
+        unreachable!("single-end input always starts the single-end reader")
+    };
 
     // Main: seed -> chain -> BATCHED seed extension across the whole read batch (NEON backend),
     // mirroring bwa-mem2's mem_chain2aln_across_reads_V2. Chunked so extension parallelizes; each
@@ -4520,6 +4764,33 @@ mod tests {
         argv.extend_from_slice(extra);
         argv.extend_from_slice(&["idx.fa", "reads.fq"]);
         Wrapper::parse_from(argv).mem
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_regular_read_inputs_start_before_validation() {
+        let dir = std::env::temp_dir().join(format!("bwa4_reader_start_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let regular = dir.join("reads.fq");
+        std::fs::write(&regular, b"").unwrap();
+        let fifo = dir.join("reads.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|status| status.success()),
+            "mkfifo failed"
+        );
+
+        let mut args = args_from(&[]);
+        args.reads = regular;
+        assert!(inputs_are_regular_files(&args));
+        args.reads = PathBuf::from("-");
+        assert!(!inputs_are_regular_files(&args));
+        args.reads = fifo;
+        assert!(!inputs_are_regular_files(&args));
+
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// `-x intractg` sets exactly the three groups bwa sets, and nothing else moves.

@@ -75,7 +75,7 @@ pub fn preset_for(mode: &str) -> Option<Preset> {
     }
 }
 
-/// Locate the reference FASTA behind an index prefix.
+/// Candidate reference FASTA paths behind an index prefix, in resolver priority order.
 ///
 /// bwa's convention is that the prefix IS the FASTA path (`bwa index genome.fa` writes
 /// `genome.fa.bwt.2bit.64` and friends), so the prefix itself is tried first. rammap builds a
@@ -85,18 +85,23 @@ pub fn preset_for(mode: &str) -> Option<Preset> {
 /// - `prefix`: the index prefix given on the command line.
 ///
 /// # Returns
-/// The path to use, or an error naming everything that was tried.
-fn reference_fasta(prefix: &Path) -> Result<std::path::PathBuf> {
-    if prefix.is_file() {
-        return Ok(prefix.to_path_buf());
-    }
+/// The literal prefix followed by its supported appended FASTA suffixes.
+pub(crate) fn reference_candidates(prefix: &Path) -> Vec<std::path::PathBuf> {
+    let mut candidates = vec![prefix.to_path_buf()];
     // A few conventional spellings, in case the prefix was given without its extension. Appended,
     // never `with_extension`: that would turn the prefix `GRCh38.p14` into another build's `GRCh38.fa`.
     for ext in ["fa", "fasta", "fna", "fa.gz", "fasta.gz"] {
         let mut candidate = prefix.as_os_str().to_os_string();
         candidate.push(".");
         candidate.push(ext);
-        let candidate = std::path::PathBuf::from(candidate);
+        candidates.push(std::path::PathBuf::from(candidate));
+    }
+    candidates
+}
+
+/// Locate the first usable reference FASTA behind an index prefix.
+fn reference_fasta(prefix: &Path) -> Result<std::path::PathBuf> {
+    for candidate in reference_candidates(prefix) {
         if candidate.is_file() {
             return Ok(candidate);
         }
