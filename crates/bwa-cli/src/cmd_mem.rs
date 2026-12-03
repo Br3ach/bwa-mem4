@@ -420,13 +420,9 @@ pub struct MemArgs {
     /// Don't modify the MAPQ of supplementary alignments.
     #[arg(short = 'q')]
     pub keep_supp_mapq: bool,
-    // `-j` -> `ignore_alt = 1` (`fastmap.cpp:694`), a local in `main_mem`, not an opt field.
-    //
-    // NO-OP in this port, and harmlessly so: `bwa_index::BntSeq`'s `Contig` has no `is_alt` field
-    // and no `.alt` file is ever read, so ALT contigs are already treated as primary-assembly
-    // sequence. Accepting the flag keeps the CLIs interchangeable; it cannot change output because
-    // the behaviour it disables is not implemented. (Consequently `max_xa_hits_alt` is also never
-    // the limit used.)
+    // `-j` -> `ignore_alt = 1` (`fastmap.cpp:694`), a local in `main_mem`, not an opt field. The
+    // normal path loads `<idxbase>.alt`; this flag skips that optional sidecar entirely, so an
+    // unreadable sidecar cannot fail a run that explicitly asked to ignore ALT metadata.
     /// Treat ALT contigs as part of the primary assembly (ignore the <idxbase>.alt file).
     #[arg(short = 'j')]
     pub ignore_alt: bool,
@@ -2565,8 +2561,8 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
     // extension and for turning a concatenated-genome offset back into (contig, position).
     // Both are loaded once, live for the whole run, and are shared immutably with every worker.
     // Together they are several GB for a human genome (memory-mapped where possible).
-    let (fm, mut bns) = if opt.meth.is_some() {
-        load_meth_index(&args.index_prefix)?
+    let (fm, bns) = if opt.meth.is_some() {
+        load_meth_index(&args.index_prefix, !args.ignore_alt)?
     } else {
         let fm = FmIndex::load(&args.index_prefix).map_err(|e| {
             let seed = format!("{}.meth.bwt.2bit.64", args.index_prefix.display());
@@ -2580,7 +2576,11 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
                 e.into()
             }
         })?;
-        let bns = BntSeq::load(&args.index_prefix)?;
+        let bns = if args.ignore_alt {
+            BntSeq::load_without_alt(&args.index_prefix)?
+        } else {
+            BntSeq::load(&args.index_prefix)?
+        };
         // `FmIndex::load` already ties `.pac` to the `.bwt`; this ties `.ann` to both.
         anyhow::ensure!(
             fm.l_pac() == bns.l_pac,
@@ -2592,11 +2592,6 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
         );
         (fm, bns)
     };
-    // `-j`: clear the ALT flags the loader just read from `<prefix>.alt`, so every contig counts as
-    // primary assembly. Done here, after loading, exactly as `fastmap.cpp:907` does it.
-    if args.ignore_alt {
-        bns.ignore_alt();
-    }
     let opt = match alt_project {
         Some(primary) => load_alt_project(&args, &bns, opt, primary)?,
         None => opt,
@@ -3094,11 +3089,13 @@ fn count_demoted(sam: &[u8]) {
 /// The `--meth` index: `<prefix>.ann/.amb/.pac` of the original genome and the converted seed
 /// index `<prefix>.meth.bwt.2bit.64` (`index --meth`). A prefix given as `<ref>.meth` is taken to
 /// mean `<ref>`, as in the fork.
-fn load_meth_index(prefix: &std::path::Path) -> anyhow::Result<(FmIndex, BntSeq)> {
-    let text = prefix.to_string_lossy();
-    let orig = std::path::PathBuf::from(text.strip_suffix(".meth").unwrap_or(&text));
-    let seed = std::path::PathBuf::from(format!("{}.meth", orig.display()));
-    let bns = BntSeq::load(&orig)?;
+fn load_meth_index(prefix: &std::path::Path, load_alt: bool) -> anyhow::Result<(FmIndex, BntSeq)> {
+    let (orig, seed) = meth_index_prefixes(prefix);
+    let bns = if load_alt {
+        BntSeq::load(&orig)?
+    } else {
+        BntSeq::load_without_alt(&orig)?
+    };
     let fm = FmIndex::load_meth(&seed, &orig, bns.l_pac).map_err(|e| {
         anyhow::anyhow!(
             "--meth: cannot load the seed index {}: {e}; build it with `bwa-mem4 index --meth`",
@@ -3114,6 +3111,13 @@ fn load_meth_index(prefix: &std::path::Path) -> anyhow::Result<(FmIndex, BntSeq)
         );
     }
     Ok((fm, bns))
+}
+
+fn meth_index_prefixes(prefix: &std::path::Path) -> (PathBuf, PathBuf) {
+    let text = prefix.to_string_lossy();
+    let orig = PathBuf::from(text.strip_suffix(".meth").unwrap_or(&text));
+    let seed = PathBuf::from(format!("{}.meth", orig.display()));
+    (orig, seed)
 }
 
 /// The regions of a `--meth` batch, deduped: the batched aligner run once per chemistry, each

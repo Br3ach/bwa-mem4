@@ -149,30 +149,43 @@ impl Contig {
 }
 
 impl BntSeq {
-    /// Load `<prefix>.ann` and `<prefix>.amb`. `prefix` is the FASTA path passed to `index`; the
-    /// index files are siblings named `<prefix>.ann`, `<prefix>.amb`, ...
+    /// Load `<prefix>.ann`, `<prefix>.amb`, and the optional `<prefix>.alt`. `prefix` is the FASTA
+    /// path passed to `index`; the index files are siblings named `<prefix>.ann`,
+    /// `<prefix>.amb`, ...
     ///
     /// # Parameters
     ///
     /// * `prefix`: the index prefix, i.e. the path of the FASTA that was indexed, WITHOUT any
     ///   extension appended. Supplied by the caller from the command line (`bwa mem <prefix> ...`).
     ///   Both `<prefix>.ann` and `<prefix>.amb` must exist and must come from the same `index` run;
-    ///   a mismatched pair is not detected here (see [`parse_amb`]).
+    ///   a mismatched pair is not detected here (see [`parse_amb`]). `<prefix>.alt` may be absent,
+    ///   but any other failure to read a present sidecar is reported.
     ///
     /// # Returns
     ///
     /// A fully populated `BntSeq` (both the contig table and the hole table). Errors are I/O errors
-    /// from either file, or [`Error::IndexFormat`] when a field is missing or unparseable.
+    /// from a required file or an unreadable present `.alt`, or [`Error::IndexFormat`] when a field
+    /// is missing or unparseable. A readable `.alt` with no matching names is valid and leaves all
+    /// contigs primary, matching BWA-MEM2.
     pub fn load(prefix: &Path) -> Result<Self> {
+        Self::load_inner(prefix, true)
+    }
+
+    /// Load the reference metadata without consulting `<prefix>.alt`, for `mem -j`.
+    pub fn load_without_alt(prefix: &Path) -> Result<Self> {
+        Self::load_inner(prefix, false)
+    }
+
+    fn load_inner(prefix: &Path, load_alt: bool) -> Result<Self> {
         let ann = std::fs::read(sibling(prefix, "ann"))?;
         let amb = std::fs::read_to_string(sibling(prefix, "amb"))?;
         let mut bns = parse_ann(&ann)?;
         parse_amb(&amb, &mut bns)?;
-        // `<prefix>.alt` is OPTIONAL (`bntseq.cpp:200` opens it and carries on if the open fails),
-        // so its absence is not an error and leaves every contig non-ALT.
-        let alt_path = sibling(prefix, "alt");
-        if let Ok(alt) = std::fs::read_to_string(&alt_path) {
-            bns.apply_alt(&alt);
+        if load_alt {
+            let path = alt_path(prefix);
+            if let Some(alt) = read_optional_alt(&path)? {
+                bns.apply_alt(&alt);
+            }
         }
         bns.build_rid_buckets();
         Ok(bns)
@@ -202,31 +215,41 @@ impl BntSeq {
     /// The file is bwa's own format, not SAM, despite looking like it: each line's FIRST
     /// tab-separated field is a contig name, and the rest of the line is ignored. Lines whose first
     /// field starts with `@` are skipped, which is how the SAM headers in bwakit's shipped `.alt`
-    /// are tolerated. A name that matches no contig is silently ignored (the C's `kh_get` miss),
-    /// so a `.alt` from a different assembly quietly marks nothing rather than failing.
+    /// are tolerated. Individual names absent from the reference are ignored like the C's
+    /// `kh_get` miss. A readable file with no matching names therefore marks nothing rather than
+    /// failing, matching BWA-MEM2.
     ///
     /// The C reads the file character by character and treats `\t`, `\n` and `\r` all as field
     /// terminators, then skips to the next `\n`. That means a lone `\r` (old Mac line endings)
     /// terminates a name but does NOT end the line, so the rest is skipped as a comment either way.
-    /// Splitting on ASCII whitespace here would differ: it would also split on spaces, and a contig
-    /// name containing a space cannot exist (`.ann` stores the name up to the first space), so the
-    /// two agree on every name that can actually match.
-    fn apply_alt(&mut self, alt: &str) {
+    /// Splitting on ASCII whitespace would differ because a space is not a delimiter here. For
+    /// example, `alt1 comment` is looked up as that whole byte string and does not match `alt1`.
+    fn apply_alt(&mut self, alt: &[u8]) {
         // Name -> index, built once. The C builds the same hash over `bns->anns[i].name`.
-        let by_name: std::collections::HashMap<&str, usize> = self
+        let by_name: std::collections::HashMap<&[u8], usize> = self
             .contigs
             .iter()
             .enumerate()
-            .map(|(i, c)| (c.name.as_str(), i))
+            .map(|(i, c)| (c.name.as_bytes(), i))
             .collect();
         // Collected first, then applied: `by_name` borrows the contig names, so the marking cannot
         // run inside the same loop.
         let mut hits = Vec::new();
-        for line in alt.split(['\n', '\r']) {
-            // First field only. `split('\t').next()` on a line with no tab yields the whole line,
-            // which is what the C's character loop does when the line ends before any tab.
-            let name = line.split('\t').next().unwrap_or("");
-            if name.is_empty() || name.starts_with('@') {
+        for line in alt.split_inclusive(|&c| c == b'\n') {
+            // The C stops the first field at tab, CR or LF, then skips to LF. A final name with no
+            // terminator is never considered. Do not require UTF-8: only the name is inspected,
+            // and ignored fields in real sidecars are arbitrary bytes.
+            let Some(end) = line
+                .iter()
+                .position(|&c| c == b'\t' || c == b'\r' || c == b'\n')
+            else {
+                continue;
+            };
+            let name = &line[..end];
+            // `kh_get` receives a C string. If a malformed field contains NUL, BWA-MEM2 looks up
+            // only the prefix before it even though its character loop consumed the whole field.
+            let name = name.split(|&c| c == b'\0').next().unwrap_or(name);
+            if name.is_empty() || name[0] == b'@' {
                 continue;
             }
             if let Some(&i) = by_name.get(name) {
@@ -238,9 +261,11 @@ impl BntSeq {
         }
     }
 
-    /// Clear every contig's ALT flag, for `mem -j` ("treat ALT contigs as part of the primary
-    /// assembly"). Port of `fastmap.cpp:907`, which likewise clears the flags AFTER the index is
-    /// loaded rather than skipping the file: same result, and it keeps the one parse path.
+    /// Clear every contig's ALT flag ("treat ALT contigs as part of the primary assembly").
+    ///
+    /// This remains available to callers that already loaded the sidecar. The CLI's `mem -j`
+    /// skips it instead, so an unreadable sidecar that the user explicitly asked to ignore cannot
+    /// fail the run; both paths leave the same flags.
     pub fn ignore_alt(&mut self) {
         for c in self.contigs.iter_mut() {
             c.is_alt = false;
@@ -499,6 +524,66 @@ fn sibling(prefix: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Return the optional ALT metadata path belonging to an index prefix.
+fn alt_path(prefix: &Path) -> PathBuf {
+    sibling(prefix, "alt")
+}
+
+/// Path context for an ALT read while retaining the original OS error as the source.
+#[derive(Debug)]
+struct AltReadError {
+    path: PathBuf,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for AltReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: cannot read ALT metadata: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for AltReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn alt_read_error(path: &Path, source: std::io::Error) -> Error {
+    let kind = source.kind();
+    Error::Io(std::io::Error::new(
+        kind,
+        AltReadError {
+            path: path.to_path_buf(),
+            source,
+        },
+    ))
+}
+
+/// Read an optional ALT sidecar as bytes.
+///
+/// Only a genuinely absent path is optional. BWA-MEM2 treats every `fopen` failure as absence;
+/// this intentionally rejects permission errors, directories and broken symlinks so ALT-aware
+/// mapping cannot silently change. A broken symlink also reports `NotFound` from `read`, so
+/// `symlink_metadata` distinguishes it from absence and preserves that failure.
+fn read_optional_alt(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Err(meta) if meta.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Ok(_) => Err(alt_read_error(path, e)),
+                Err(meta) => Err(alt_read_error(path, meta)),
+            }
+        }
+        Err(e) => Err(alt_read_error(path, e)),
+    }
+}
+
 /// Wrap a description of a malformed index file into the crate's error type.
 ///
 /// # Parameters
@@ -697,6 +782,138 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alt_fixture(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-alt-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("ref.fa");
+        std::fs::write(
+            sibling(&prefix, "ann"),
+            b"8 2 11\n0 primary (null)\n0 4 0\n0 alt1 (null)\n4 4 0\n",
+        )
+        .unwrap();
+        std::fs::write(sibling(&prefix, "amb"), b"8 2 0\n").unwrap();
+        (dir, prefix)
+    }
+
+    #[test]
+    fn missing_alt_is_optional() {
+        let (dir, prefix) = alt_fixture("missing");
+        let bns = BntSeq::load(&prefix).unwrap();
+        assert_eq!(bns.n_alt(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ignored_alt_fields_do_not_have_to_be_utf8() {
+        let (dir, prefix) = alt_fixture("bytes");
+        std::fs::write(
+            sibling(&prefix, "alt"),
+            b"alt1\t0\tprimary\t1\t60\t4M\t\xff\n",
+        )
+        .unwrap();
+        let bns = BntSeq::load(&prefix).unwrap();
+        assert_eq!(bns.n_alt(), 1);
+        assert!(bns.contigs[1].is_alt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_alt_is_not_treated_as_missing() {
+        let (dir, prefix) = alt_fixture("unreadable");
+        let alt = sibling(&prefix, "alt");
+        std::fs::create_dir(&alt).unwrap();
+        let expected = std::fs::read(&alt).unwrap_err();
+        let err = BntSeq::load(&prefix).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains(&alt.display().to_string()), "{text}");
+        let Error::Io(io) = err else {
+            panic!("expected a typed I/O error, got {err:?}")
+        };
+        let source = std::error::Error::source(&io)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("the original OS error remains in the source chain");
+        assert_eq!(io.kind(), expected.kind());
+        assert_eq!(source.raw_os_error(), expected.raw_os_error());
+        let bns = BntSeq::load_without_alt(&prefix).unwrap();
+        assert_eq!(bns.n_alt(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readable_alt_with_no_matching_name_is_allowed() {
+        let (dir, prefix) = alt_fixture("unmatched");
+        let alt = sibling(&prefix, "alt");
+        for bytes in [
+            &b""[..],
+            &b"alt1"[..], // BWA-MEM2 ignores a final name with no field/line terminator.
+            &b"other\t0\tprimary\t1\t60\t4M\n"[..],
+        ] {
+            std::fs::write(&alt, bytes).unwrap();
+            let bns = BntSeq::load(&prefix).unwrap();
+            assert_eq!(bns.n_alt(), 0, "{bytes:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn alt_name_delimiters_match_bwa_mem2() {
+        let (dir, prefix) = alt_fixture("delimiters");
+        let alt = sibling(&prefix, "alt");
+        for (bytes, expected) in [
+            (&b"alt1\n"[..], [false, true]),
+            (&b"alt1"[..], [false, false]),
+            (&b"alt1\tignored"[..], [false, true]),
+            (&b"alt1\rprimary\r"[..], [false, true]),
+            (&b"alt1\0ignored\n"[..], [false, true]),
+            (&b"alt1 ignored\n"[..], [false, false]),
+            (&b"primary\nalt1"[..], [true, false]),
+            (&b"primary\nalt1\n"[..], [true, true]),
+            (&b"@SQ\tSN:alt1\tLN:4\n"[..], [false, false]),
+        ] {
+            std::fs::write(&alt, bytes).unwrap();
+            let bns = BntSeq::load(&prefix).unwrap();
+            assert_eq!(
+                [bns.contigs[0].is_alt, bns.contigs[1].is_alt],
+                expected,
+                "{bytes:?}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn broken_alt_symlink_is_not_treated_as_missing() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, prefix) = alt_fixture("broken-link");
+        let alt = sibling(&prefix, "alt");
+        symlink(dir.join("missing-target"), &alt).unwrap();
+        let expected = std::fs::read(&alt).unwrap_err();
+        let err = BntSeq::load(&prefix).unwrap_err();
+        assert!(
+            err.to_string().contains(&alt.display().to_string()),
+            "{err}"
+        );
+        let Error::Io(io) = err else {
+            panic!("expected a typed I/O error, got {err:?}")
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+        let source = std::error::Error::source(&io)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("the original OS error remains in the source chain");
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(source.raw_os_error(), expected.raw_os_error());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parses_committed_tiny_index() {
