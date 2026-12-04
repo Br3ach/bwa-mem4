@@ -204,10 +204,12 @@ dependencies = [
  "bwa-mem4-mem",
  "bwa-mem4-neon",
  "clap",
+ "libc",
  "libmimalloc-sys",
  "rammap-core",
  "rayon",
  "rust-htslib",
+ "tempfile",
 ]
 
 [[package]]
@@ -250,6 +252,7 @@ version = "4.5.0"
 dependencies = [
  "bwa-mem4-core",
  "caps-sa",
+ "libc",
  "libsais",
  "libsais-rs",
  "memmap2",

@@ -20,6 +20,7 @@ name = "bwa_index"
 bwa-core = { workspace = true }
 rayon = { workspace = true }
 memmap2 = { workspace = true }
+tempfile = "3.10"
 # Optional faster suffix-array construction (index BUILD only). Off by default: the default build
 # uses the in-tree pure-Rust SA-IS and stays byte-identical with zero extra dependencies. With
 # `--features libsais` the SA is built by libsais-rs instead (a pure-Rust translation of Ilya
@@ -46,7 +47,9 @@ libsais = { version = "0.2", optional = true, default-features = false }
 # A suffix array is UNIQUE, so the produced index is byte-identical either way; only build speed / peak
 # build RAM changes, never `mem` output. Enabled with `--features capsa`. Experimental (spike).
 caps-sa = { version = "0.7", git = "https://github.com/Br3ach/caps-sa", rev = "593f92e8916c678b187553a0e74e0b025901c572", optional = true }
-tempfile = { version = "3.10", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # `BWA4_TRAFFIC` cache-line counters in `backward_ext`, `get_sa` and `get_sa_batch`. OFF by default,
@@ -90,7 +93,7 @@ libsais-c-omp = ["libsais-c", "libsais/openmp"]
 libsais-omp = ["libsais"]
 # Experimental CaPS-SA backend (spike). Not in `default`. In-memory build ~ libsais-class speed, plus a
 # bounded-RAM external-memory build that libsais/SA-IS cannot do. Byte-identical (a SA is unique).
-capsa = ["dep:caps-sa", "dep:tempfile"]
+capsa = ["dep:caps-sa"]
 
 [[example]]
 name = "libsais_parity"
