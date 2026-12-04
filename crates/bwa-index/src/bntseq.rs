@@ -245,20 +245,9 @@ impl BntSeq {
             .enumerate()
             .map(|(i, c)| (c.name.as_bytes(), i))
             .collect();
-        // Collected first, then applied: `by_name` borrows the contig names, so the marking cannot
-        // run inside the same loop.
-        let mut hits = Vec::new();
-        for line in alt.split(|&b| b == b'\n' || b == b'\r') {
-            // First field only. `split(..).next()` on a line with no tab yields the whole line,
-            // which is what the C's character loop does when the line ends before any tab.
-            let name = line.split(|&b| b == b'\t').next().unwrap_or(&[]);
-            if name.is_empty() || name.starts_with(b"@") {
-                continue;
-            }
-            if let Some(&i) = by_name.get(name) {
-                hits.push(i);
-            }
-        }
+        let hits: Vec<_> = alt_names(alt)
+            .filter_map(|name| by_name.get(name).copied())
+            .collect();
         for &i in &hits {
             self.contigs[i].is_alt = true;
         }
@@ -691,6 +680,13 @@ where
         .ok_or_else(|| fmt_err(&format!("{what}: missing field")))?
         .parse::<T>()
         .map_err(|_| fmt_err(&format!("{what}: parse error")))
+}
+
+/// Names from the first ALT field. Ignore headers and unused fields.
+pub(crate) fn alt_names(alt: &[u8]) -> impl Iterator<Item = &[u8]> {
+    alt.split(|&byte| byte == b'\n' || byte == b'\r')
+        .filter_map(|line| line.split(|&byte| byte == b'\t').next())
+        .filter(|name| !name.is_empty() && !name.starts_with(b"@"))
 }
 
 #[cfg(test)]

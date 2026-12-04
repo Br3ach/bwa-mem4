@@ -120,7 +120,7 @@ fn batch_count_respects_verbosity() {
 /// pair and changes paired-end output.
 #[test]
 fn zero_k_and_zero_t_use_the_default_batch() {
-    let dir = std::env::temp_dir().join("bwa4_batch_zero_test");
+    let dir = std::env::temp_dir().join("bwa4_batch_zero_k_t_test");
     std::fs::create_dir_all(&dir).unwrap();
     let fq = dir.join("r.fq");
     write_reads(&fq, 100, 100);

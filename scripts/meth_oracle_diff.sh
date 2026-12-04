@@ -6,10 +6,10 @@
 #   scripts/meth_oracle_diff.sh
 #
 # FORK    the fork's binary [reference/bwa-mem3-cpp/bwa-mem3.arm64]
-# GENOME  a GRCh38 FASTA with .fai (contigs 20, 22, MT), only needed to build work/meth/ref.fa
-#         the first time [work/giab/genome.fa]
+# GENOME  a GRCh38 FASTA with .fai (contigs 20, 22, MT) [work/giab/genome.fa]
 # PAIRS   simulated pairs per library [5000]
 # OURS    our binary [target/release/bwa-mem4, built first]
+# W       unique run-owned work directory [work/meth/<timestamp>-<pid>]
 #
 # The reference is chr20:44.0-44.4M, chr22:20.0-20.2M with a 30-N run and a 200 bp lowercase run
 # injected, and chrM: two nuclear contigs, ambiguous bases, soft-masked bases and a contig end.
@@ -19,8 +19,10 @@ cd "$(dirname "$0")/.."
 FORK="${FORK:-reference/bwa-mem3-cpp/bwa-mem3.arm64}"
 GENOME="${GENOME:-work/giab/genome.fa}"
 PAIRS="${PAIRS:-5000}"
-W=work/meth
-mkdir -p "$W/fork" "$W/ours" "$W/sim" "$W/out"
+W="${W:-work/meth/$(date +%Y%m%d-%H%M%S)-$$}"
+mkdir -p "$(dirname "$W")"
+mkdir "$W"
+mkdir "$W/fork" "$W/ours" "$W/sim" "$W/out"
 [ -x "$FORK" ] || { echo "no fork binary at $FORK (set FORK=)" >&2; exit 1; }
 
 if [ ! -s "$W/ref.fa" ]; then
@@ -56,8 +58,8 @@ if [ -z "${OURS:-}" ]; then
 fi
 
 echo "[index] fork and ours, --meth"
-# From 0.18 the fork refuses to overwrite an index (`--force`) and deletes `.meth.fa` unless kept.
-for t in fork ours; do rm -f "$W/$t/ref.fa".*; cp "$W/ref.fa" "$W/$t/ref.fa"; done
+# From 0.18 the fork refuses to overwrite an index and deletes `.meth.fa` unless kept.
+for t in fork ours; do cp "$W/ref.fa" "$W/$t/ref.fa"; done
 "$FORK" index --meth --keep-meth-fasta "$W/fork/ref.fa" > /dev/null 2>&1
 "$OURS" index --meth --keep-meth-fasta "$W/ours/ref.fa" 2> /dev/null
 for f in ref.fa.meth.fa ref.fa.pac ref.fa.ann ref.fa.amb ref.fa.meth.pac ref.fa.meth.ann ref.fa.meth.amb; do
@@ -65,19 +67,26 @@ for f in ref.fa.meth.fa ref.fa.pac ref.fa.ann ref.fa.amb ref.fa.meth.pac ref.fa.
 done
 # The fork's .bwt.2bit.64 carries an 8-byte footer the format does not need (see index_diff.sh).
 for f in ref.fa.bwt.2bit.64 ref.fa.meth.bwt.2bit.64; do
-  n=$(stat -f %z "$W/ours/$f" 2>/dev/null || stat -c %s "$W/ours/$f")
-  head -c "$n" "$W/fork/$f" | cmp -s - "$W/ours/$f" || { echo "  index file $f DIFFERS" >&2; exit 1; }
+  ours_n=$(wc -c < "$W/ours/$f")
+  fork_n=$(wc -c < "$W/fork/$f")
+  [ "$fork_n" -eq $((ours_n + 8)) ] || { echo "  index file $f has an unexpected size" >&2; exit 1; }
+  head -c "$ours_n" "$W/fork/$f" | cmp -s - "$W/ours/$f" || { echo "  index file $f DIFFERS" >&2; exit 1; }
 done
 echo "  identical (bwt files up to the fork's footer)"
 echo "[index] --meth-only, -p elsewhere"
 mkdir -p "$W/fork_min" "$W/ours_min"
-rm -f "$W"/fork_min/ref.* "$W"/ours_min/ref.*
 "$FORK" index --meth --meth-only -p "$W/fork_min/ref" "$W/ref.fa" > /dev/null 2>&1
 "$OURS" index --meth --meth-only -p "$W/ours_min/ref" "$W/ref.fa" 2> /dev/null
 [ "$(ls "$W/fork_min")" = "$(ls "$W/ours_min")" ] || { echo "  --meth-only file sets DIFFER" >&2; exit 1; }
 for f in $(ls "$W/ours_min"); do
-  n=$(stat -f %z "$W/ours_min/$f" 2>/dev/null || stat -c %s "$W/ours_min/$f")
-  head -c "$n" "$W/fork_min/$f" | cmp -s - "$W/ours_min/$f" || { echo "  --meth-only $f DIFFERS" >&2; exit 1; }
+  if [[ "$f" == *.bwt.2bit.64 ]]; then
+    ours_n=$(wc -c < "$W/ours_min/$f")
+    fork_n=$(wc -c < "$W/fork_min/$f")
+    [ "$fork_n" -eq $((ours_n + 8)) ] || { echo "  --meth-only $f has an unexpected size" >&2; exit 1; }
+    head -c "$ours_n" "$W/fork_min/$f" | cmp -s - "$W/ours_min/$f" || { echo "  --meth-only $f DIFFERS" >&2; exit 1; }
+  else
+    cmp -s "$W/fork_min/$f" "$W/ours_min/$f" || { echo "  --meth-only $f DIFFERS" >&2; exit 1; }
+  fi
 done
 echo "  identical: $(ls "$W/ours_min" | wc -l | tr -d ' ') files"
 
@@ -96,11 +105,12 @@ run() {
   shift
   "$FORK" mem "$@" "$W/fork/ref.fa" "${reads[@]}" 2> /dev/null | grep -v '^@PG' > "$W/out/$name.fork.sam"
   "$OURS" mem "$@" "$W/ours/ref.fa" "${reads[@]}" 2> /dev/null | grep -v '^@PG' > "$W/out/$name.ours.sam"
-  local n d
+  local n status
   n=$(grep -vc '^@' "$W/out/$name.fork.sam" || true)
-  d=$(diff "$W/out/$name.fork.sam" "$W/out/$name.ours.sam" | grep -c '^<' || true)
-  printf '  %-12s %6s records  %s\n' "$name" "$n" "$([ "$d" = 0 ] && echo identical || echo "$d DIFFER")"
-  if [ "$n" = 0 ] || [ "$d" != 0 ]; then
+  status=identical
+  cmp -s "$W/out/$name.fork.sam" "$W/out/$name.ours.sam" || status=DIFFER
+  printf '  %-12s %6s records  %s\n' "$name" "$n" "$status"
+  if [ "$n" = 0 ] || [ "$status" != identical ]; then
     fail=1
     diff "$W/out/$name.fork.sam" "$W/out/$name.ours.sam" | head -6 | cut -c1-200 >&2 || true
   fi

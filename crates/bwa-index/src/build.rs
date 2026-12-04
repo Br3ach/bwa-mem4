@@ -80,18 +80,20 @@
 //!
 //! | Construct | What it means |
 //! |-----------|---------------|
-//! | `File::create(..).and_then(|f| BufWriter::new(f).write_all(..))?` | `BufWriter` batches many small writes into one syscall each; `and_then` chains the two fallible steps; `?` propagates either failure. Writing the `.pac` byte by byte unbuffered would be dominated by syscall overhead. |
+//! | `OpenOptions::new().create_new(true)` | atomically creates an output only when no directory entry already has that name. This prevents a path that appeared after the prefix preflight from being truncated. |
 //! | `OsString` | a filename as the operating system represents it, which is not guaranteed to be valid UTF-8. Used to append extensions to the index prefix without assuming the user's path is text. |
 //! | `write!` / `writeln!` to a `BufWriter` | formatted output whose exact spacing has to match the C's `printf`. The macros are the formatting layer; the byte-identity traps they hide are documented at each call site. |
 //! | `&[u8]` parameters everywhere | the big arrays are passed as borrowed slices, so no stage copies the genome to hand it to the next one. |
 
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use bwa_core::{dna, Error, Result};
 use rayon::prelude::*;
+
+mod alt;
 
 use crate::rand48::Rand48;
 // Only the ARRAY backend of `build_bwt_and_samples` materializes a suffix array, so both importers
@@ -326,8 +328,9 @@ struct AmbRec {
 ///
 /// * `fasta`: path to an existing plain-text (NOT gzipped) FASTA, supplied by the CLI's `index`
 ///   subcommand. Used both as the input to read and as the PREFIX for all five outputs, which are
-///   created/truncated beside it. The caller must have write permission on the containing
-///   directory. The file is read fully into memory, so it must fit in RAM.
+///   created beside it. Any existing component is refused and left unchanged. The caller must
+///   have write permission on the containing directory. The file is read fully into memory, so it
+///   must fit in RAM.
 ///
 /// # Returns
 ///
@@ -350,7 +353,9 @@ pub fn build_index(fasta: &Path) -> Result<()> {
 ///
 /// - `fasta`: the reference to read.
 /// - `prefix`: the path the five output files are named after. Its directory must exist and be
-///   writable; nothing here creates it.
+///   writable; nothing here creates it. Temporary `.b4lock` markers on the ordinary and `.meth`
+///   prefixes serialize cooperating builders. Forced termination can leave those markers and
+///   partial components for explicit inspection and cleanup.
 pub fn build_index_with_prefix(fasta: &Path, prefix: &Path) -> Result<()> {
     build_index_parts(fasta, prefix, true, true)
 }
@@ -367,6 +372,18 @@ pub fn build_index_parts(
     prefix: &Path,
     unpacked: bool,
     fm_index: bool,
+) -> Result<()> {
+    let mut reservation = IndexBuildReservation::acquire(prefix)?;
+    reservation.build_requested(fasta, unpacked, fm_index, None)?;
+    reservation.finish()
+}
+
+fn build_index_parts_reserved(
+    fasta: &Path,
+    prefix: &Path,
+    unpacked: bool,
+    fm_index: bool,
+    prepare_alt: impl FnOnce(&[AnnRec]) -> Result<()>,
 ) -> Result<()> {
     // 1. Encode the forward reference to 2-bit codes, randomizing N via lrand48, and collect the
     //    contig annotations and ambiguous-base holes (as bwa-mem2's add1 does).
@@ -467,17 +484,8 @@ pub fn build_index_parts(
     let l_pac = forward.len() as i64;
     let n_seqs = anns.len() as i32;
 
-    // A rebuild writes .pac/.ann/.amb long before the .bwt (the suffix array, the step that runs
-    // out of memory, sits between them). Drop the old .bwt first, so a build that dies there
-    // leaves no index rather than a new .pac beside an old .bwt that `mem` would happily load.
-    // The others are unlinked too, never truncated in place: a running `mem` has the old .pac
-    // mmapped, and truncating that inode would SIGBUS it. Unlinked, it keeps the old file.
-    for ext in ["bwt.2bit.64", "pac", "ann", "amb", "0123"] {
-        match std::fs::remove_file(sibling(prefix, ext)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-    }
+    // Publish complete ALT metadata before any index component becomes visible.
+    prepare_alt(&anns)?;
 
     // 2. Write .pac (2-bit packed forward reference).
     write_pac(&sibling(prefix, "pac"), &forward)?;
@@ -522,7 +530,10 @@ pub fn build_index_parts(
     });
     // `bref` grew from `forward` in place (step 4), so there is no second copy to free here.
     if unpacked {
-        std::fs::write(sibling(prefix, "0123"), &bref)?;
+        let path = sibling(prefix, "0123");
+        let mut out = BufWriter::new(create_output(&path)?);
+        out.write_all(&bref)?;
+        out.flush()?;
     }
 
     // 5. Build and write the FM-index (.bwt.2bit.64).
@@ -550,11 +561,270 @@ pub(crate) fn sibling(prefix: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+const INDEX_EXTENSIONS: [&str; 5] = ["pac", "ann", "amb", "0123", "bwt.2bit.64"];
+// Keep `.meth.<marker>` no longer than the longest existing index suffix (`.bwt.2bit.64`).
+// This preserves the basename limit on filesystems whose NAME_MAX is 255 bytes.
+const BUILD_MARKER_EXTENSION: &str = "b4lock";
+
+/// Exclusive, crash-visible reservation for one ordinary and methylation prefix pair.
+///
+/// A normal return, error, or unwind removes the marker. Forced termination can leave it behind,
+/// which deliberately makes the next build fail until the interrupted outputs are inspected.
+pub struct IndexBuildReservation {
+    requested: PathBuf,
+    base: PrefixReservation,
+    meth: PrefixReservation,
+    successor: Option<PrefixReservation>,
+    started: bool,
+}
+
+struct PrefixReservation {
+    prefix: PathBuf,
+    path: PathBuf,
+    file: Option<File>,
+    active: bool,
+}
+
+impl PrefixReservation {
+    fn acquire(prefix: PathBuf, allow_impossible_components: bool) -> Result<Self> {
+        let path = sibling(&prefix, BUILD_MARKER_EXTENSION);
+        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(Error::Other(format!(
+                    "index build marker exists: {}; another build may be running, or a previous \
+                     build was interrupted",
+                    path.display()
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut reservation = Self {
+            prefix,
+            path,
+            file: Some(file),
+            active: true,
+        };
+        writeln!(
+            reservation.file.as_mut().unwrap(),
+            "pid={}",
+            std::process::id()
+        )?;
+        reservation.file.as_mut().unwrap().flush()?;
+
+        for ext in INDEX_EXTENSIONS {
+            let path = sibling(&reservation.prefix, ext);
+            if allow_impossible_components {
+                refuse_existing_output_allow_impossible(&path)?;
+            } else {
+                refuse_existing_output(&path)?;
+            }
+        }
+        Ok(reservation)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.file.take();
+        std::fs::remove_file(&self.path)?;
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for PrefixReservation {
+    fn drop(&mut self) {
+        self.file.take();
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl IndexBuildReservation {
+    /// Atomically reserve both sides of the semantic `<prefix>` and `<prefix>.meth` pair.
+    ///
+    /// A requested prefix ending in `.meth` is treated as the seed side and reserves its parent
+    /// first. Every caller therefore takes the pair in the same order, and neither an ordinary CLI
+    /// invocation nor a direct library builder can assemble the two sides independently.
+    pub fn acquire(prefix: &Path) -> Result<Self> {
+        // Preserve the caller's final dot or other lexical components because loaders
+        // append suffixes to that same spelling.
+        let requested = if prefix.is_absolute() {
+            prefix.to_owned()
+        } else {
+            std::env::current_dir()?.join(prefix)
+        };
+        let (base_prefix, meth_prefix) = semantic_prefixes(&requested);
+        let seed_requested = requested == meth_prefix;
+        let base = PrefixReservation::acquire(base_prefix, seed_requested)?;
+        let meth = PrefixReservation::acquire(meth_prefix, !seed_requested)?;
+        // A seed spelling can itself be interpreted as a historical base by `mem --meth`.
+        // Reserving its child prevents adjacent `.meth` pairs from being populated by
+        // independent builds in either order. All builders acquire parent before child.
+        let successor = if seed_requested {
+            Some(PrefixReservation::acquire(
+                sibling(&requested, "meth"),
+                true,
+            )?)
+        } else {
+            None
+        };
+        refuse_existing_output(&sibling(&meth.prefix, "fa"))?;
+        Ok(Self {
+            requested,
+            base,
+            meth,
+            successor,
+            started: false,
+        })
+    }
+
+    /// The absolute spelling of the prefix passed to [`Self::acquire`].
+    pub fn requested_prefix(&self) -> &Path {
+        &self.requested
+    }
+
+    /// Build at the requested prefix while both reservations remain held.
+    /// An explicit ALT path selects verified metadata instead of the FASTA-adjacent sidecar.
+    pub fn build_requested(
+        &mut self,
+        fasta: &Path,
+        unpacked: bool,
+        fm_index: bool,
+        alt: Option<&Path>,
+    ) -> Result<()> {
+        self.start_once()?;
+        build_index_parts_reserved(fasta, &self.requested, unpacked, fm_index, |anns| {
+            alt::prepare(fasta, &self.requested, alt, anns)
+        })
+    }
+
+    fn start_once(&mut self) -> Result<()> {
+        if self.started {
+            return Err(Error::Other("index reservation already used".into()));
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    /// Build the ordinary and converted seed components from one original FASTA.
+    /// ALT metadata belongs to the original reference, never to the converted seed.
+    pub fn build_methylation(
+        &mut self,
+        fasta: &Path,
+        meth_only: bool,
+        keep_meth_fasta: bool,
+        alt: Option<&Path>,
+    ) -> Result<()> {
+        if self.requested != self.base.prefix {
+            return Err(Error::Other(
+                "methylation requires the base index prefix".into(),
+            ));
+        }
+        self.start_once()?;
+        // A methylation build writes both namespaces. Check every seed name before
+        // publishing the base, even when the ordinary-only preflight skipped a name
+        // that this filesystem cannot represent.
+        for ext in INDEX_EXTENSIONS {
+            refuse_existing_output(&sibling(&self.meth.prefix, ext))?;
+        }
+        let fasta = std::path::absolute(fasta)?;
+        let meth_fasta = sibling(&self.meth.prefix, "fa");
+        refuse_existing_output(&sibling(&self.meth.prefix, "alt"))?;
+        // The base and converted seed must consume the same FASTA bytes. A FIFO or a
+        // changing regular file can return another reference when reopened.
+        // Derive the staging directory from an actual output path. `Path::parent` treats a
+        // terminal `.` component lexically, so using `self.requested.parent()` could select the
+        // output directory's parent for prefixes such as `-p writable/.`.
+        let directory = meth_fasta.parent().unwrap_or_else(|| Path::new("."));
+        let mut snapshot = tempfile::Builder::new()
+            .prefix(".bwa-meth-source-")
+            .tempfile_in(directory)?;
+        std::io::copy(&mut File::open(&fasta)?, snapshot.as_file_mut())?;
+        snapshot.as_file_mut().flush()?;
+        build_index_parts_reserved(
+            snapshot.path(),
+            &self.requested,
+            false,
+            !meth_only,
+            |anns| alt::prepare(&fasta, &self.requested, alt, anns),
+        )?;
+        write_meth_fasta(snapshot.path(), &meth_fasta)?;
+        build_index_parts_reserved(&meth_fasta, &self.meth.prefix, false, true, |_| Ok(()))?;
+        if !keep_meth_fasta {
+            std::fs::remove_file(meth_fasta)?;
+        }
+        Ok(())
+    }
+
+    /// Release both reservations after every related artifact has been published successfully.
+    pub fn finish(mut self) -> Result<()> {
+        let successor = match self.successor.as_mut() {
+            Some(reservation) => reservation.finish(),
+            None => Ok(()),
+        };
+        let meth = self.meth.finish();
+        let base = self.base.finish();
+        successor?;
+        meth?;
+        base
+    }
+}
+
+/// Whether a prefix uses the methylation seed suffix, including case aliases.
+pub fn is_meth_seed_prefix(prefix: &Path) -> bool {
+    meth_seed_base(prefix).is_some()
+}
+
+fn meth_seed_base(prefix: &Path) -> Option<PathBuf> {
+    let bytes = prefix.as_os_str().as_encoded_bytes();
+    let split = bytes.len().checked_sub(5)?;
+    if !bytes[split..].eq_ignore_ascii_case(b".meth") {
+        return None;
+    }
+    // SAFETY: this is a prefix of bytes obtained from one `OsStr`. The split is before the
+    // nonempty ASCII suffix `.meth`, so it cannot cut through a platform encoding sequence.
+    let base = unsafe { OsString::from_encoded_bytes_unchecked(bytes[..split].to_vec()) };
+    Some(PathBuf::from(base))
+}
+
+fn semantic_prefixes(requested: &Path) -> (PathBuf, PathBuf) {
+    match meth_seed_base(requested) {
+        Some(base) => (base, requested.to_owned()),
+        None => (requested.to_owned(), sibling(requested, "meth")),
+    }
+}
+
+fn refuse_existing_output_allow_impossible(path: &Path) -> Result<()> {
+    match refuse_existing_output(path) {
+        #[cfg(unix)]
+        Err(Error::Io(error)) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => Ok(()),
+        result => result,
+    }
+}
+
+fn refuse_existing_output(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::Other(format!(
+            "output exists: {}; build under a fresh prefix, or remove verified \
+             incomplete artifacts while no readers are using them",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Create a new index component without truncating a path that appeared after the preflight.
+fn create_output(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new().write(true).create_new(true).open(path)?)
+}
+
 /// `index --meth`'s seed FASTA (`meth_index_build` in fg-labs/bwa-mem3 0.16, MIT): every contig
 /// of `fasta` twice, `r<name>` with G->A then `f<name>` with C->T, uppercased first, 100 bases a
 /// line. Its index (`<ref>.meth.*`) is what `mem --meth` seeds on.
 pub fn write_meth_fasta(fasta: &Path, out: &Path) -> Result<()> {
-    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    let mut w = std::io::BufWriter::new(create_output(out)?);
     // One contig at a time, so the genome is never held whole just before the `--meth` index.
     let mut bases = 0usize;
     for_each_contig(fasta, |c| {
@@ -676,7 +946,7 @@ fn for_each_contig(path: &Path, mut f: impl FnMut(FastaContig) -> Result<()>) ->
 ///
 /// # Parameters
 ///
-/// * `path`: the `.pac` output path from [`sibling`]. Created, truncated if it exists.
+/// * `path`: the `.pac` output path from [`sibling`]. It must not already exist.
 /// * `forward`: the FORWARD reference only, one base code per byte, each in `0..=3`. Length is `L`.
 ///   Index `i` is a forward (1L) reference POSITION. Passing the 2L array here would produce a
 ///   `.pac` twice the correct size (that is plain bwa-0.7's layout, not bwa-mem2's).
@@ -694,7 +964,7 @@ fn write_pac(path: &Path, forward: &[u8]) -> Result<()> {
     // partial byte when `L` is not a multiple of 4. Mirrors the C's
     // `(l_pac>>2) + ((l_pac&3) == 0 ? 0 : 1)` (`bntseq.cpp:344`).
     let payload_bytes = (n_bases >> 2) + usize::from(!n_bases.is_multiple_of(4));
-    let mut out = BufWriter::new(File::create(path)?);
+    let mut out = BufWriter::new(create_output(path)?);
     out.write_all(&pac[..payload_bytes])?;
     // The C's comment: "the following codes make the pac file size always (l_pac/4+1+1)". When `L`
     // is a multiple of 4 there is no partial byte, so an explicit zero byte is emitted to keep the
@@ -741,7 +1011,7 @@ fn write_pac(path: &Path, forward: &[u8]) -> Result<()> {
 ///   only to mirror the C's signature, and a mismatch would make the file unparseable.
 /// * `anns`: one record per contig, in reference order (the order that defines the offsets).
 fn write_ann(path: &Path, l_pac: i64, n_seqs: i32, anns: &[AnnRec]) -> Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w = BufWriter::new(create_output(path)?);
     writeln!(w, "{l_pac} {n_seqs} {SEED}")?;
     for a in anns {
         // gi is always 0; anno is always non-empty ("(null)" when absent) so it is always printed.
@@ -780,7 +1050,7 @@ fn write_ann(path: &Path, l_pac: i64, n_seqs: i32, anns: &[AnnRec]) -> Result<()
 ///   LENGTH is header field 3 (`n_holes`), so this is not the place `.ann`'s per-contig `n_ambs`
 ///   comes from. May be empty for an N-free reference, giving a header-only file.
 fn write_amb(path: &Path, l_pac: i64, n_seqs: i32, ambs: &[AmbRec]) -> Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w = BufWriter::new(create_output(path)?);
     writeln!(w, "{} {} {}", l_pac, n_seqs, ambs.len())?;
     for a in ambs {
         writeln!(w, "{} {} {}", a.offset, a.len, a.amb)?;
@@ -1211,7 +1481,7 @@ fn write_fm_body(
     // `fwrite` of the packed `CP_OCC` struct: 4 x i64 then 4 x u64, no padding (both members are
     // 8-byte aligned so `align(64)` adds none), 64 bytes exactly.
     // ---- Step F: serialize --------------------------------------------------------------------
-    let mut out = BufWriter::new(File::create(path)?);
+    let mut out = BufWriter::new(create_output(path)?);
     out.write_all(&(n as i64).to_le_bytes())?;
     for c in count {
         out.write_all(&c.to_le_bytes())?;
@@ -1233,8 +1503,8 @@ fn write_fm_body(
 /// nor the checkpoint array is ever resident. Only `bref` and the `5 * sa_count`-byte samples
 /// (which the format places after every checkpoint) stay in RAM.
 ///
-/// The file is written as `<path>.tmp` and renamed over `path` only after the final flush, so a
-/// build that fails mid-sort never leaves a truncated `.bwt.2bit.64` that `mem` would load.
+/// A private same-directory file is published without replacing an existing BWT only
+/// after the final flush. Failed builds leave the published path untouched.
 #[cfg(feature = "capsa")]
 fn write_fm_body(
     path: &Path,
@@ -1243,22 +1513,29 @@ fn write_fm_body(
     sa_count: usize,
     count: [i64; 5],
 ) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    match stream_fm_file(&tmp, &bref, n, sa_count, count) {
-        Ok(()) => Ok(std::fs::rename(&tmp, path)?),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".bwa-fm-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
+    let staged = builder.tempfile_in(directory)?;
+    stream_fm_file(staged.as_file().try_clone()?, &bref, n, sa_count, count)?;
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// The body of the `capsa` [`write_fm_body`]: same bytes, in the same order, as the array path.
 #[cfg(feature = "capsa")]
 fn stream_fm_file(
-    tmp: &Path,
+    staged: File,
     bref: &[u8],
     n: usize,
     sa_count: usize,
@@ -1268,7 +1545,7 @@ fn stream_fm_file(
     assert!(two_l > 0, "reference must be non-empty");
     debug_assert_eq!(n, two_l + 1);
 
-    let mut out = BufWriter::with_capacity(1 << 20, File::create(tmp)?);
+    let mut out = BufWriter::with_capacity(1 << 20, staged);
     out.write_all(&(n as i64).to_le_bytes())?;
     for c in count {
         out.write_all(&c.to_le_bytes())?;
@@ -1359,26 +1636,327 @@ fn stream_fm_file(
 mod tests {
     use super::*;
 
-    /// A rebuild replaces each file with a new inode, so a running `mem` that mmapped the old .pac
-    /// keeps reading the old bytes instead of a truncated file (SIGBUS).
+    #[cfg(all(feature = "capsa", unix))]
     #[test]
+    fn streaming_stage_never_truncates_hard_linked_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("input.fa");
+        let bwt = dir.path().join("index.bwt.2bit.64");
+        let old_tmp = dir.path().join("index.bwt.2bit.64.tmp");
+        let bytes = b">x\nACGTACGT\n";
+        std::fs::write(&fasta, bytes).unwrap();
+        std::fs::hard_link(&fasta, &old_tmp).unwrap();
+        write_fm_index(&bwt, vec![0, 1, 2, 3, 0, 1, 2, 3]).unwrap();
+        assert_eq!(std::fs::read(&fasta).unwrap(), bytes);
+        assert_eq!(std::fs::read(&old_tmp).unwrap(), bytes);
+        assert_ne!(std::fs::read(&bwt).unwrap(), bytes);
+    }
+
+    #[cfg(feature = "capsa")]
+    #[test]
+    fn streaming_stage_never_replaces_existing_bwt() {
+        let dir = tempfile::tempdir().unwrap();
+        let bwt = dir.path().join("index.bwt.2bit.64");
+        std::fs::write(&bwt, b"keep").unwrap();
+        assert!(write_fm_index(&bwt, vec![0, 1, 2, 3, 0, 1, 2, 3]).is_err());
+        assert_eq!(std::fs::read(&bwt).unwrap(), b"keep");
+    }
+
     #[cfg(unix)]
-    fn rebuild_never_truncates_in_place() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("bwa-reidx-{}", std::process::id()));
+    #[test]
+    fn ordinary_long_prefix_does_not_require_impossible_seed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("x".repeat(240));
+        let reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        reservation.finish().unwrap();
+    }
+
+    #[test]
+    fn prefix_dot_component_keeps_builder_and_loader_names_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("dot");
+        std::fs::create_dir(&subdir).unwrap();
+        let prefix = subdir.join(".");
+        let fasta = dir.path().join("source.fa");
+        std::fs::write(&fasta, b">c\nACGTACGT\n").unwrap();
+        let mut reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        reservation
+            .build_requested(&fasta, false, true, None)
+            .unwrap();
+        reservation.finish().unwrap();
+        assert!(sibling(&prefix, "bwt.2bit.64").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn methylation_dot_prefix_stages_inside_the_output_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let output = parent.join("writable");
+        std::fs::create_dir_all(&output).unwrap();
+        let fasta = root.path().join("source.fa");
+        std::fs::write(&fasta, b">c\nACGTACGT\n").unwrap();
+        let prefix = output.join(".");
+        let mut reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = reservation.build_methylation(&fasta, true, false, None);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        result.unwrap();
+        reservation.finish().unwrap();
+        assert!(sibling(&prefix, "pac").exists());
+        assert!(sibling(&sibling(&prefix, "meth"), "bwt.2bit.64").exists());
+    }
+
+    #[test]
+    fn reservation_is_single_use_before_alt_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("source.fa");
+        let prefix = dir.path().join("index");
+        std::fs::write(&fasta, b">alt1\nACGTACGT\n").unwrap();
+        let mut reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        reservation
+            .build_requested(&fasta, false, false, None)
+            .unwrap();
+        std::fs::write(sibling(&fasta, "alt"), b"alt1\t0\t8\tchr1\t100\t108\n").unwrap();
+        let error = reservation
+            .build_requested(&fasta, false, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already used"), "{error}");
+        assert!(!sibling(&prefix, "alt").exists());
+        reservation.finish().unwrap();
+    }
+
+    /// Once a complete generation exists, a same-length reference must not replace any component.
+    #[test]
+    fn existing_index_generation_is_refused_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-refuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let fasta = dir.join("t.fa");
         std::fs::write(&fasta, b">c\nACGTACGTTTGACCA\n").unwrap();
         build_index(&fasta).unwrap();
-        let old = std::fs::File::open(dir.join("t.fa.pac")).unwrap();
-        let old_bytes = std::fs::read(dir.join("t.fa.pac")).unwrap();
-        build_index(&fasta).unwrap();
-        for ext in ["pac", "ann", "amb", "0123", "bwt.2bit.64"] {
-            assert!(dir.join(format!("t.fa.{ext}")).exists(), "{ext}");
+
+        let before: Vec<_> = ["pac", "ann", "amb", "0123", "bwt.2bit.64"]
+            .map(|ext| {
+                let path = dir.join(format!("t.fa.{ext}"));
+                (path.clone(), std::fs::read(path).unwrap())
+            })
+            .into_iter()
+            .collect();
+
+        std::fs::write(&fasta, b">c\nTTGACCAACGTACGT\n").unwrap();
+        let err = build_index(&fasta).unwrap_err().to_string();
+        assert!(err.contains("output exists"), "{err}");
+        for (path, bytes) in before {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
-        let new_ino = std::fs::metadata(dir.join("t.fa.pac")).unwrap().ino();
-        assert_ne!(old.metadata().unwrap().ino(), new_ino);
-        assert_eq!(old.metadata().unwrap().len(), old_bytes.len() as u64);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_component_blocks_even_when_not_requested() {
+        let root = std::env::temp_dir().join(format!(
+            "bwa-reidx-components-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for ext in INDEX_EXTENSIONS {
+            let dir = root.join(ext.replace('.', "-"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fasta = dir.join("t.fa");
+            let output = dir.join(format!("t.fa.{ext}"));
+            std::fs::write(&fasta, b">c\nACGT\n").unwrap();
+            std::fs::write(&output, b"keep").unwrap();
+            let err = build_index_parts(&fasta, &fasta, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("output exists"), "{ext}: {err}");
+            assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+            assert!(!sibling(&fasta, BUILD_MARKER_EXTENSION).exists());
+            assert!(!sibling(&fasta, "pac").exists() || ext == "pac");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn build_marker_serializes_builders_and_is_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("t");
+        let marker = sibling(&prefix, BUILD_MARKER_EXTENSION);
+
+        let first = IndexBuildReservation::acquire(&prefix).unwrap();
+        let err = match IndexBuildReservation::acquire(&prefix) {
+            Ok(_) => panic!("a second builder acquired the same prefix"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("build marker exists"), "{err}");
+        assert!(marker.exists());
+        first.finish().unwrap();
+        assert!(!marker.exists());
+        assert!(!sibling(&sibling(&prefix, "meth"), BUILD_MARKER_EXTENSION).exists());
+
+        IndexBuildReservation::acquire(&prefix)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn base_and_seed_prefixes_cannot_be_built_independently() {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-pair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("ref.fa");
+        let seed_fasta = dir.join("seed.fa");
+        let prefix = dir.join("index");
+        let seed_prefix = sibling(&prefix, "meth");
+        std::fs::write(&fasta, b">a\nACGT\n").unwrap();
+        std::fs::write(&seed_fasta, b">b\nTTTTCCCC\n").unwrap();
+
+        build_index_with_prefix(&fasta, &prefix).unwrap();
+        let err = build_index_with_prefix(&seed_fasta, &seed_prefix)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output exists"), "{err}");
+        assert!(!sibling(&seed_prefix, "bwt.2bit.64").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adjacent_historical_seed_pairs_cannot_be_built_in_either_order() {
+        let root = tempfile::tempdir().unwrap();
+        for reverse in [false, true] {
+            let dir = root
+                .path()
+                .join(if reverse { "reverse" } else { "forward" });
+            std::fs::create_dir_all(&dir).unwrap();
+            let first_fasta = dir.join("first.fa");
+            let second_fasta = dir.join("second.fa");
+            let historical_base = dir.join("index.METH");
+            let child = sibling(&historical_base, "meth");
+            std::fs::write(&first_fasta, b">a\nACGTACGT\n").unwrap();
+            std::fs::write(&second_fasta, b">b\nTTTTCCCC\n").unwrap();
+            let (first, second) = if reverse {
+                (&historical_base, &child)
+            } else {
+                (&child, &historical_base)
+            };
+
+            build_index_with_prefix(&first_fasta, first).unwrap();
+            let error = build_index_with_prefix(&second_fasta, second)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("output exists"), "{reverse}: {error}");
+        }
+    }
+
+    #[test]
+    fn hidden_meth_suffix_uses_the_same_pair_as_the_loader() {
+        let hidden = Path::new("dir/.meth");
+        let (base, seed) = semantic_prefixes(hidden);
+        assert!(is_meth_seed_prefix(hidden));
+        assert_eq!(base.as_os_str().as_encoded_bytes(), b"dir/");
+        assert_eq!(seed, hidden);
+    }
+
+    #[test]
+    fn reservation_anchors_relative_paths_and_preserves_name_limit() {
+        let dir = PathBuf::from(format!(
+            ".bwa-reidx-relative-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reservation = IndexBuildReservation::acquire(&dir.join("index")).unwrap();
+        assert!(reservation.requested_prefix().is_absolute());
+        assert!(reservation.base.path.is_absolute());
+        assert!(reservation.meth.path.is_absolute());
+        assert!(format!(".meth.{BUILD_MARKER_EXTENSION}").len() <= ".bwt.2bit.64".len());
+        reservation.finish().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn component_appearing_after_preflight_is_not_truncated() {
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-late-component-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("t");
+        let reservation = IndexBuildReservation::acquire(&prefix).unwrap();
+        let pac = sibling(&prefix, "pac");
+        std::fs::write(&pac, b"keep").unwrap();
+        assert!(create_output(&pac).is_err());
+        assert_eq!(std::fs::read(&pac).unwrap(), b"keep");
+        drop(reservation);
+        assert!(!sibling(&prefix, BUILD_MARKER_EXTENSION).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_component_symlink_is_an_existing_output() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bwa-reidx-dangling-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("t");
+        let pac = sibling(&prefix, "pac");
+        symlink(dir.join("missing"), &pac).unwrap();
+        let err = match IndexBuildReservation::acquire(&prefix) {
+            Ok(_) => panic!("a dangling component symlink was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("output exists"), "{err}");
+        assert!(std::fs::symlink_metadata(&pac).is_ok());
+        assert!(!sibling(&prefix, BUILD_MARKER_EXTENSION).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1391,6 +1969,7 @@ mod tests {
         std::fs::write(&fasta, b">a\n>b\n").unwrap();
         assert!(build_index(&fasta).is_err());
         assert!(!dir.join("t.fa.pac").exists());
+        assert!(!sibling(&fasta, BUILD_MARKER_EXTENSION).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1430,10 +2009,12 @@ mod tests {
         let bns = crate::bntseq::BntSeq::load(&fasta).unwrap();
         assert_eq!(bns.contigs[0].comment(), b"caf\xe9 x");
 
-        std::fs::write(&fasta, b">c\xe9\nACGT\n").unwrap();
-        assert!(build_index(&fasta).is_err(), "a name has to be text");
-        std::fs::write(&fasta, b">c\nAC\xe9GT\n").unwrap();
-        assert!(build_index(&fasta).is_err(), "a base has to be ASCII");
+        let bad_name = dir.join("bad-name.fa");
+        std::fs::write(&bad_name, b">c\xe9\nACGT\n").unwrap();
+        assert!(build_index(&bad_name).is_err(), "a name has to be text");
+        let bad_base = dir.join("bad-base.fa");
+        std::fs::write(&bad_base, b">c\nAC\xe9GT\n").unwrap();
+        assert!(build_index(&bad_base).is_err(), "a base has to be ASCII");
 
         std::fs::remove_dir_all(&dir).ok();
     }

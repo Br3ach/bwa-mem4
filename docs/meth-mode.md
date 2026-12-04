@@ -59,8 +59,19 @@ genome:
 `mem --meth` needs `genome.fa.{amb,ann,pac}` and `genome.fa.meth.{amb,ann,pac,bwt.2bit.64}`.
 `index --meth --meth-only` writes just those seven, without `genome.fa.bwt.2bit.64`, which only
 plain `mem` reads. Neither index gets a `.0123`. `-p PREFIX` writes the index elsewhere and copies
-the FASTA's `.alt` beside it. An existing index is refused unless `--force`. You may also pass the
-`.meth` prefix itself as the index.
+the FASTA's `.alt` beside it. You may also pass the exact lowercase `.meth` seed prefix itself as
+the index. Other case spellings remain base names when loading historical indexes. Existing
+core, methylation, and converted-FASTA artifacts and conflicting ALT metadata are refused. Explicit
+`index --mmi` output is also published without replacement. Automatic `mem -x` cache refreshes remain
+outside this protection. Build under a fresh `-p` prefix instead of replacing a published index.
+`--force` is accepted on a fresh methylation prefix for compatibility but never permits overwrite.
+To use a verified sidecar that is already at a fresh relocated prefix, pass its path with --alt.
+An explicit sidecar must match at least one reference contig and any existing destination bytes.
+Ordinary relocated indexing also copies an optional source `.alt` sidecar before publishing its
+core index. An interrupted build can leave `.b4lock` markers on the base and `.meth` prefixes, plus
+partial files. Inspect and remove only verified incomplete artifacts while no readers or builders
+are using either prefix. A standalone ordinary build whose prefix ends in `.meth` reserves its
+parent and child prefixes too, so it cannot be combined with a separately built base index or child.
 
 These are the same files bwa-mem3 0.18 writes. They are byte-identical except for the 8-byte
 footer that bwa-mem3 appends to `.bwt.2bit.64` and the format does not need. Each tool loads the

@@ -2573,8 +2573,8 @@ pub fn run(mut args: MemArgs, argv: &[String]) -> anyhow::Result<()> {
             if std::path::Path::new(&seed).exists() {
                 anyhow::anyhow!(
                     "{e}\nThis may be a --meth-only index: use mem --meth for methylation \
-                     alignment, or rebuild with index --meth --force (without --meth-only) for \
-                     ordinary alignment."
+                     alignment, or build a complete index under a fresh prefix with index --meth \
+                     -p <new-prefix> (without --meth-only) for ordinary alignment."
                 )
             } else {
                 e.into()
@@ -3097,9 +3097,7 @@ fn load_meth_index(
     prefix: &std::path::Path,
     ignore_alt: bool,
 ) -> anyhow::Result<(FmIndex, BntSeq)> {
-    let text = prefix.to_string_lossy();
-    let orig = std::path::PathBuf::from(text.strip_suffix(".meth").unwrap_or(&text));
-    let seed = std::path::PathBuf::from(format!("{}.meth", orig.display()));
+    let (orig, seed) = meth_index_prefixes(prefix);
     let bns = if ignore_alt {
         BntSeq::load_without_alt(&orig)?
     } else {
@@ -3107,19 +3105,41 @@ fn load_meth_index(
     };
     let fm = FmIndex::load_meth(&seed, &orig, bns.l_pac).map_err(|e| {
         anyhow::anyhow!(
-            "--meth: cannot load the seed index {}: {e}; build it with `bwa-mem4 index --meth`",
+            "--meth: cannot load the seed index {}: {e}; build a complete replacement with \
+             `bwa-mem4 index --meth -p <new-prefix> <reference.fa>`",
             seed.display()
         )
     })?;
     // The seed index is the genome converted both ways, so exactly twice as long.
     if fm.ref_seq_len != 4 * bns.l_pac + 1 {
         anyhow::bail!(
-            "--meth: {} is not the seed index of {} (rebuild with `bwa-mem4 index --meth`)",
+            "--meth: {} is not the seed index of {} (build a complete replacement with \
+             `bwa-mem4 index --meth -p <new-prefix> <reference.fa>`)",
             seed.display(),
             orig.display()
         );
     }
     Ok((fm, bns))
+}
+
+/// Interpret only an exact lowercase final `.meth` as the seed spelling, as the historical reader
+/// did. Case variants remain valid base names for indexes built before new builds began reserving
+/// them, and lexical terminal-dot spellings are preserved for existing bundles.
+fn meth_index_prefixes(prefix: &Path) -> (PathBuf, PathBuf) {
+    let bytes = prefix.as_os_str().as_encoded_bytes();
+    let orig = match bytes.strip_suffix(b".meth") {
+        Some(base) => {
+            // SAFETY: `base` is a prefix of bytes obtained from this platform's `OsStr` encoding.
+            // The split is immediately before the nonempty ASCII substring `.meth`, which is a
+            // boundary that `OsStr::as_encoded_bytes` explicitly permits.
+            let base = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(base.to_vec()) };
+            PathBuf::from(base)
+        }
+        None => prefix.to_owned(),
+    };
+    let mut name = orig.as_os_str().to_os_string();
+    name.push(".meth");
+    (orig, PathBuf::from(name))
 }
 
 /// The regions of a `--meth` batch, deduped: the batched aligner run once per chemistry, each
@@ -4352,6 +4372,24 @@ fn run_in_order<C: Send, R: Send>(chunks: Vec<C>, f: impl Fn(C) -> R + Sync) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meth_prefix_selection_preserves_historical_spellings() {
+        for (input, expected_base, expected_seed) in [
+            ("P", "P", "P.meth"),
+            ("P.meth", "P", "P.meth"),
+            ("P.METH", "P.METH", "P.METH.meth"),
+            ("P.meth.METH", "P.meth.METH", "P.meth.METH.meth"),
+            ("P.METH.METH", "P.METH.METH", "P.METH.METH.meth"),
+            ("P.meth.METH.meth", "P.meth.METH", "P.meth.METH.meth"),
+            ("dir/.", "dir/.", "dir/..meth"),
+            ("dir/..meth", "dir/.", "dir/..meth"),
+        ] {
+            let (base, seed) = meth_index_prefixes(Path::new(input));
+            assert_eq!(base, Path::new(expected_base), "{input}");
+            assert_eq!(seed, Path::new(expected_seed), "{input}");
+        }
+    }
 
     /// The chunks tile `0..n` in order within `[min, max]` (only the last may be shorter), and
     /// [`run_in_order`] hands results back in chunk order whichever worker finished first.

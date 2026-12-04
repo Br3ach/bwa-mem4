@@ -298,14 +298,65 @@ pub fn build_mmi(preset: Preset, fasta: &Path, path: &Path) -> Result<()> {
     let fasta_str = fasta
         .to_str()
         .context("reference path is not valid UTF-8")?;
-    let path_str = path.to_str().context("index path is not valid UTF-8")?;
     let aligner = Aligner::from_fasta(fasta_str, preset)
         .with_context(|| format!("building the rammap index from {}", fasta.display()))?;
-    aligner
-        .index()
-        .save(path_str)
-        .with_context(|| format!("writing {}", path.display()))?;
+    save_mmi_staged(path, false, |staged| {
+        aligner.index().save(staged)?;
+        Ok(())
+    })
+    .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Write a complete MMI on the destination filesystem, then publish it in one step.
+/// Explicit builds refuse an existing cache. Automatic stale-cache refreshes replace
+/// the old cache only after the new one is complete.
+fn save_mmi_staged(
+    path: &Path,
+    replace: bool,
+    save: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".bwa-mmi-").suffix(".mmi");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let staged = builder.tempfile_in(directory)?;
+    let staged_path = staged
+        .path()
+        .to_str()
+        .context("staged MMI path is not valid UTF-8")?;
+    save(staged_path)?;
+    if replace {
+        staged.persist(path).map_err(|error| error.error)?;
+    } else {
+        staged
+            .persist_noclobber(path)
+            .map_err(|error| error.error)?;
+    }
     Ok(())
+}
+
+/// Existing paths can share an inode through hard links or symlinks.
+fn existing_paths_alias(left: &Path, right: &Path) -> Result<bool> {
+    let left_metadata = std::fs::metadata(left)?;
+    let right_metadata = std::fs::metadata(right)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(left_metadata.dev() == right_metadata.dev()
+            && left_metadata.ino() == right_metadata.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left_metadata, right_metadata);
+        Ok(left.canonicalize()? == right.canonicalize()?)
+    }
 }
 
 /// Load rammap's minimizer index, building and caching it beside the reference the first time.
@@ -398,9 +449,31 @@ fn load_or_build_index(
         "[M::main_mem] rammap index built in {:.1}s",
         started.elapsed().as_secs_f64()
     );
-    // A cache that cannot be written is a warning, never an error: the run can still proceed, it
-    // will just pay the build again next time. Build it with `bwa-mem4 index --mmi` to avoid this.
-    if let Err(e) = aligner.index().save(&cache_str) {
+    // A cache alias of the FASTA must never replace that source. An unwritable
+    // cache remains a warning because the in-memory aligner is ready to use.
+    let alias = if cache.exists() {
+        match existing_paths_alias(&cache, &fasta) {
+            Ok(alias) => alias,
+            Err(error) => {
+                eprintln!(
+                    "[M::main_mem] could not verify cache path {} ({error})",
+                    cache.display()
+                );
+                return Ok(aligner);
+            }
+        }
+    } else {
+        false
+    };
+    if alias {
+        eprintln!(
+            "[M::main_mem] could not cache the index at {} (path aliases the reference)",
+            cache.display()
+        );
+    } else if let Err(e) = save_mmi_staged(&cache, true, |staged| {
+        aligner.index().save(staged)?;
+        Ok(())
+    }) {
         eprintln!(
             "[M::main_mem] could not cache the index at {} ({e})",
             cache.display()
@@ -499,5 +572,36 @@ mod tests {
             "the @PG VN: written into every long-read SAM does not match the linked rammap-core; \
              bump `rammap_version` to match Cargo.toml"
         );
+    }
+}
+
+#[cfg(test)]
+mod staged_mmi_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_mmi_refresh_replaces_only_after_complete_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.mmi");
+        std::fs::write(&path, b"old").unwrap();
+        save_mmi_staged(&path, true, |staged| {
+            std::fs::write(staged, b"complete")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn explicit_mmi_publication_preserves_existing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.mmi");
+        std::fs::write(&path, b"old").unwrap();
+        assert!(save_mmi_staged(&path, false, |staged| {
+            std::fs::write(staged, b"new")?;
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"old");
     }
 }

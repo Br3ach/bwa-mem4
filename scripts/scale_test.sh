@@ -11,8 +11,9 @@ REF="${REF:-/Users/benjamin/Database/VEP_database/Homo_sapiens.GRCh38.dna.primar
 REGION="${REGION:-20}"
 NREADS="${NREADS:-5000}"
 THREADS="${THREADS:-8}"
-W=work8
-mkdir -p "$W"
+W="${W:-work8/$(date +%Y%m%d-%H%M%S)-$$}"
+mkdir -p "$(dirname "$W")"
+mkdir "$W"
 
 cargo build --release --quiet
 OURS=target/release/bwa-mem4
@@ -54,9 +55,19 @@ def load(p):
         r.setdefault((f[0], fl&0x1c0), []).append(l.rstrip())
     return r
 o=load(sys.argv[1]); u=load(sys.argv[2])
-t=s=0
-for k in o:
-    for a,b in zip(o[k], u.get(k,[])): t+=1; s+= (a==b)
-print(f"PE concordance: {s}/{t} ({100*s/t:.2f}%) byte-identical records")
+t=s=missing=extra=0
+for k in set(o) | set(u):
+    oracle = o.get(k, [])
+    ours = u.get(k, [])
+    t += max(len(oracle), len(ours))
+    s += sum(a == b for a, b in zip(oracle, ours))
+    missing += max(0, len(oracle) - len(ours))
+    extra += max(0, len(ours) - len(oracle))
+if not t:
+    print("PE concordance unavailable: both outputs contain no alignment records", file=sys.stderr)
+    raise SystemExit(1)
+percent = 100 * s / t
+print(f"PE concordance: {s}/{t} ({percent:.2f}%) byte-identical records; "
+      f"missing={missing} extra={extra}")
 PY
 echo "SCALE GATE: index PASS"
