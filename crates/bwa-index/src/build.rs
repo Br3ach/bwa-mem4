@@ -996,16 +996,30 @@ fn store_sa_sample(high: &mut u8, low: &mut [u8; 4], position: u64) {
     *low = (position as u32).to_le_bytes();
 }
 
-#[cfg(feature = "capsa")]
+#[cfg(all(feature = "capsa", unix))]
 fn checkpoint_staging_dir(directory: &Path) -> std::io::Result<tempfile::TempDir> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".bwa-fm-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    use std::os::unix::fs::PermissionsExt;
+
+    let stage = tempfile::Builder::new()
+        .prefix(".bwa-fm-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(directory)?;
+    // Restore owner access masked by umask without unnecessarily changing inherited bits.
+    let mut permissions = stage.path().metadata()?.permissions();
+    let mode = permissions.mode();
+    if mode & 0o777 != 0o700 {
+        permissions.set_mode((mode & 0o7000) | 0o700);
+        std::fs::set_permissions(stage.path(), permissions)?;
     }
-    builder.tempdir_in(directory)
+    Ok(stage)
+}
+
+#[cfg(feature = "capsa")]
+fn publish_checkpoint_stage(staged: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(feature = "capsa")]
@@ -1017,14 +1031,23 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
     let mut sa_low = vec![[0u8; 4]; sa_count];
 
     // Stage on the destination filesystem and publish only after flushing succeeds.
-    let directory = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-    let stage = checkpoint_staging_dir(directory.unwrap_or(Path::new(".")))?;
-    let staged_path = stage.path().join("index");
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged_path)?;
-    let mut out = BufWriter::with_capacity(1024 * 1024, file);
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".bwa-fm-");
+    #[cfg(unix)]
+    let _stage = checkpoint_staging_dir(directory)?;
+    #[cfg(unix)]
+    let directory = {
+        use std::os::unix::fs::PermissionsExt;
+        // The enclosing directory is private. Preserve the final BWT's normal file mode.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        _stage.path()
+    };
+    let mut staged = builder.tempfile_in(directory)?;
+    let mut out = BufWriter::with_capacity(1024 * 1024, staged.as_file_mut());
     out.write_all(&(n as i64).to_le_bytes())?;
     for value in count {
         out.write_all(&value.to_le_bytes())?;
@@ -1069,7 +1092,7 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
     out.write_all(&sentinel.to_le_bytes())?;
     out.flush()?;
     drop(out);
-    std::fs::rename(staged_path, path)?;
+    publish_checkpoint_stage(staged, path)?;
     Ok(())
 }
 
@@ -1359,7 +1382,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let stage = checkpoint_staging_dir(parent.path()).unwrap();
         let mode = stage.path().metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0);
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
@@ -1367,12 +1390,15 @@ mod tests {
     fn failed_checkpoint_publication_removes_staged_file() {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("ref.bwt.2bit.64");
-        std::fs::create_dir(&destination).unwrap();
-        let existing = destination.join("existing");
-        std::fs::write(&existing, b"preserve").unwrap();
+        std::fs::write(&destination, b"preserve").unwrap();
+        let mut staged = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        staged.write_all(b"replacement").unwrap();
+        let staged_path = staged.path().to_owned();
 
-        assert!(write_fm_index(&destination, vec![0, 1, 2, 3]).is_err());
-        assert_eq!(std::fs::read(existing).unwrap(), b"preserve");
+        let error = publish_checkpoint_stage(staged, &destination).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(destination).unwrap(), b"preserve");
+        assert!(!staged_path.exists());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 

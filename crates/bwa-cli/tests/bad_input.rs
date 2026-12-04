@@ -170,3 +170,46 @@ fn a_non_utf8_argument_is_an_error_not_a_panic() {
     let out = mem(&[tiny().as_os_str(), path]);
     assert_refused(&out, "No such file");
 }
+
+#[cfg(all(unix, feature = "capsa"))]
+#[test]
+fn capsa_index_accepts_umask_without_owner_search() {
+    let (dir, _) = scratch("capsa_staging_umask");
+    let prefix = dir.join("index");
+    let out = Command::new("/bin/sh")
+        .args(["-c", r#"umask 0177; exec "$@""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_bwa-mem4"))
+        .args(["index", "-p"])
+        .arg(&prefix)
+        .arg(tiny())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for extension in ["pac", "ann", "amb", "0123", "bwt.2bit.64"] {
+        let actual = format!("{}.{extension}", prefix.display());
+        let oracle = format!("{}.{extension}", tiny().display());
+        assert_eq!(
+            std::fs::read(actual).unwrap(),
+            std::fs::read(oracle).unwrap()
+        );
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |extension: &str| {
+        std::fs::metadata(format!("{}.{extension}", prefix.display()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("bwt.2bit.64"), mode("pac"));
+    assert!(std::fs::read_dir(&dir).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".bwa-fm-")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
