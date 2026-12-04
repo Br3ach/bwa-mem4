@@ -271,6 +271,7 @@ dependencies = [
  "libsais-rs",
  "memmap2",
  "rayon",
+ "tempfile",
 ]
 
 [[package]]

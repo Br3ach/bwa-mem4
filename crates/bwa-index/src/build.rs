@@ -251,6 +251,7 @@ const SENTINEL_CODE: u8 = 4;
 /// Padding symbol for BWT rows past the end of the last checkpoint block: the C's `DUMMY_CHAR`
 /// (`FMI_search.h:44`). Like the sentinel it sets no bit anywhere, so padded rows are simply
 /// absent from every base's bitmap.
+#[cfg(not(feature = "capsa"))]
 const DUMMY_CHAR: u8 = 6;
 
 /// One FASTA record as read: `>name comment` plus the concatenated sequence lines (whitespace
@@ -789,9 +790,11 @@ fn write_amb(path: &Path, l_pac: i64, n_seqs: i32, ambs: &[AmbRec]) -> Result<()
 }
 
 /// `i64` words per checkpoint block in `.bwt.2bit.64`: 4 counts, then 4 one-hot masks.
+#[cfg(not(feature = "capsa"))]
 const CP_WORDS: usize = 8;
 
 /// What [`write_fm_index`] serializes, in the space the suffix array occupied.
+#[cfg(not(feature = "capsa"))]
 struct FmParts {
     /// `buf[..nb]`: the BWT, row `i` in byte `i % 8` (little-endian) of `buf[i / 8]`. `buf[nb..]`
     /// is free room, at least [`CP_WORDS`] words per checkpoint block, which the checkpoints reuse.
@@ -804,6 +807,7 @@ struct FmParts {
 }
 
 /// Row `i`'s BWT symbol in [`FmParts::buf`]'s packed words.
+#[cfg(not(feature = "capsa"))]
 fn bwt_at(packed: &[i64], i: usize) -> u8 {
     (packed[i / SA_SAMPLE_STRIDE] >> (8 * (i % SA_SAMPLE_STRIDE))) as u8
 }
@@ -949,91 +953,163 @@ fn pack_rows(
     })
 }
 
-/// Streaming (`--features capsa`) counterpart of [`build_bwt_and_samples`]: the same three outputs,
-/// filled from CaPS-SA's external-memory emit callback so the `8 * N`-byte suffix array is never
-/// resident. Only `bwt` (1 byte per row) and the samples (`N / 8` entries) stay in RAM.
-///
-/// `build_ext_mem` emits the suffix array of `bref` in rank order and WITHOUT a sentinel, i.e. the
-/// `k`-th call carries our `sa[k + 1]`. Our row 0 is the empty suffix (`sa[0] = 2L`), which the
-/// callback never sees, so it is filled before the walk starts.
 #[cfg(feature = "capsa")]
-fn build_bwt_and_samples(bref: Vec<u8>, n: usize, sa_count: usize) -> Result<FmParts> {
-    let bref = &bref[..];
-    let two_l = bref.len();
-    assert!(two_l > 0, "reference must be non-empty");
-    debug_assert_eq!(n, two_l + 1);
+#[derive(Default)]
+struct Checkpoint {
+    prefix: [i64; 4],
+    masks: [u64; 4],
+    rows: usize,
+}
 
-    let mut bwt = vec![DUMMY_CHAR; n];
-    let mut sa_ls_word = vec![0u32; sa_count];
-    let mut sa_ms_byte = vec![0u8; sa_count];
-    // Row 0 is the empty suffix: `sa[0] = 2L != 0`, so it is NOT the sentinel row, and its
-    // preceding character is the last base of the 2L reference.
-    bwt[0] = bref[two_l - 1];
-    (sa_ls_word[0], sa_ms_byte[0]) = split_sa_sample(two_l as i64);
+#[cfg(feature = "capsa")]
+impl Checkpoint {
+    fn push(&mut self, symbol: u8, out: &mut impl Write) -> std::io::Result<()> {
+        if let Some(mask) = self.masks.get_mut(usize::from(symbol)) {
+            *mask |= 1 << (CP_BLOCK_SIZE - 1 - self.rows);
+        }
+        self.rows += 1;
+        if self.rows == CP_BLOCK_SIZE {
+            self.write_block(out)?;
+        }
+        Ok(())
+    }
 
-    // `-1` means "not seen yet"; the assert below turns a constructor that never emits row 0 into a
-    // build failure rather than a silently wrong index.
-    let mut sentinel_index: i64 = -1;
-    // Next row to fill. Invariant at each callback entry: rows `0..row` of `bwt` are final, and
-    // every sample index `< row / 8` is final.
+    fn write_block(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        let mut bytes = [0; 64];
+        for (base, (&prefix, &mask)) in self.prefix.iter().zip(&self.masks).enumerate() {
+            bytes[8 * base..8 * (base + 1)].copy_from_slice(&prefix.to_le_bytes());
+            bytes[32 + 8 * base..32 + 8 * (base + 1)].copy_from_slice(&mask.to_le_bytes());
+        }
+        out.write_all(&bytes)?;
+        for (prefix, mask) in self.prefix.iter_mut().zip(self.masks) {
+            *prefix += i64::from(mask.count_ones());
+        }
+        self.masks = [0; 4];
+        self.rows = 0;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "capsa")]
+fn store_sa_sample(high: &mut u8, low: &mut [u8; 4], position: u64) {
+    *high = (position >> 32) as u8;
+    *low = (position as u32).to_le_bytes();
+}
+
+#[cfg(feature = "capsa")]
+fn checkpoint_staging_dir(directory: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".bwa-fm-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(directory)
+}
+
+#[cfg(feature = "capsa")]
+fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
+    let n = bref.len() + 1;
+    let sa_count = (n >> 3) + 1;
+    let count = fm_base_counts(&bref);
+    let mut sa_high = vec![0u8; sa_count];
+    let mut sa_low = vec![[0u8; 4]; sa_count];
+
+    // Stage on the destination filesystem and publish only after flushing succeeds.
+    let directory = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let stage = checkpoint_staging_dir(directory.unwrap_or(Path::new(".")))?;
+    let staged_path = stage.path().join("index");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)?;
+    let mut out = BufWriter::with_capacity(1024 * 1024, file);
+    out.write_all(&(n as i64).to_le_bytes())?;
+    for value in count {
+        out.write_all(&value.to_le_bytes())?;
+    }
+
+    // CaPS emits suffixes in rank order, excluding the empty suffix at row zero.
+    store_sa_sample(&mut sa_high[0], &mut sa_low[0], bref.len() as u64);
+    let mut checkpoint = Checkpoint::default();
+    checkpoint.push(bref[bref.len() - 1], &mut out)?;
     let mut row = 1usize;
+    let mut sentinel = None;
     let opts = caps_sa::ExtMemOpts::default();
-    caps_sa::build_ext_mem(bref, &opts, |pos| {
-        // `sa_value` is a 2L-space POSITION, our `sa[row]`.
-        let sa_value = pos as i64;
-        bwt[row] = if sa_value == 0 {
-            sentinel_index = row as i64;
+    caps_sa::build_ext_mem(&bref, &opts, |position| {
+        let symbol = if position == 0 {
+            sentinel = Some(row as i64);
             SENTINEL_CODE
         } else {
-            bref[(sa_value - 1) as usize]
+            bref[position as usize - 1]
         };
+        checkpoint.push(symbol, &mut out)?;
         if row.is_multiple_of(SA_SAMPLE_STRIDE) {
-            (
-                sa_ls_word[row / SA_SAMPLE_STRIDE],
-                sa_ms_byte[row / SA_SAMPLE_STRIDE],
-            ) = split_sa_sample(sa_value);
+            let sample = row / SA_SAMPLE_STRIDE;
+            store_sa_sample(&mut sa_high[sample], &mut sa_low[sample], position);
         }
         row += 1;
         Ok(())
     })?;
+    drop(bref);
 
-    assert_eq!(row, n, "CaPS-SA emitted {} rows, expected {}", row, n);
-    assert!(
-        sentinel_index >= 0,
-        "suffix array must contain the sentinel (0)"
-    );
-    // shortcut: packs into a fresh buffer, so this path keeps its bwt + samples peak; it streams
-    // the suffix array, which is the term that matters.
-    let nb = n.div_ceil(SA_SAMPLE_STRIDE);
-    let mut buf = vec![0i64; nb + CP_WORDS * ((n >> 6) + 1)];
-    buf[..nb].par_iter_mut().enumerate().for_each(|(j, w)| {
-        let mut symbols = [DUMMY_CHAR; SA_SAMPLE_STRIDE];
-        for (k, s) in symbols.iter_mut().enumerate() {
-            if let Some(&b) = bwt.get(j * SA_SAMPLE_STRIDE + k) {
-                *s = b;
-            }
-        }
-        *w = i64::from_le_bytes(symbols);
-    });
-    let mut samples = sa_ms_byte;
-    samples.reserve(4 * nb);
-    for w in sa_ls_word {
-        samples.extend_from_slice(&w.to_le_bytes());
+    if row != n {
+        return Err(
+            std::io::Error::other("CaPS-SA emitted an unexpected number of suffixes").into(),
+        );
     }
-    Ok(FmParts {
-        buf,
-        nb,
-        sentinel_index,
-        samples,
-    })
+    let sentinel =
+        sentinel.ok_or_else(|| std::io::Error::other("CaPS-SA omitted suffix position zero"))?;
+    // The final checkpoint includes zero masks for padded rows. Always emit it as
+    // the file format requires (n / 64) + 1 checkpoint records.
+    checkpoint.write_block(&mut out)?;
+    out.write_all(&sa_high)?;
+    out.write_all(sa_low.as_flattened())?;
+    out.write_all(&sentinel.to_le_bytes())?;
+    out.flush()?;
+    drop(out);
+    std::fs::rename(staged_path, path)?;
+    Ok(())
 }
 
-/// A sampled SA value (a 2L-space POSITION) as the format's low u32 and high byte (`int8_t` in the
-/// C; bit 39 is never set at genome scale).
-#[cfg(feature = "capsa")]
-fn split_sa_sample(v: i64) -> (u32, u8) {
-    let v = v as u64;
-    ((v & 0xFFFF_FFFF) as u32, ((v >> 32) & 0xFF) as u8)
+fn fm_base_counts(bref: &[u8]) -> [i64; 5] {
+    // ---- Step B: count[5], the cumulative base counts ----------------------------------------
+    // count[5] = {0, #A, #A+#C, #A+#C+#G, 2L} over the 2L binary bases (parallel histogram reduce).
+    // The C builds this in `build_index` while transcoding the reference (`FMI_search.cpp:345-360`)
+    // and does the same rotate-into-cumulative shuffle. Note it counts the 2L reference, NOT the
+    // N-length BWT: the sentinel is excluded here and compensated by load_index's `+1` per entry.
+    // Because the second half is the reverse complement of the first, #A == #T and #C == #G exactly.
+    // `hist[c]` is the raw occurrence count of base code `c` in the 2L reference (not cumulative).
+    // The fold/reduce pair keeps a private 4-slot histogram per rayon chunk, then sums them.
+    let hist = bref
+        .par_iter()
+        .fold(
+            || [0i64; 4],
+            |mut h, &c| {
+                h[c as usize] += 1;
+                h
+            },
+        )
+        .reduce(
+            || [0i64; 4],
+            |mut a, b| {
+                for k in 0..4 {
+                    a[k] += b[k];
+                }
+                a
+            },
+        );
+    // `count[c]` = number of bases strictly less than `c`, i.e. the exclusive prefix sum of `hist`
+    // with a final total. These are ROW offsets in the sorted BWT (where each base's block of rows
+    // begins), on-disk values, one less per entry than what `load_index` keeps in memory.
+    [
+        0,
+        hist[0],
+        hist[0] + hist[1],
+        hist[0] + hist[1] + hist[2],
+        bref.len() as i64,
+    ]
 }
 
 /// `.bwt.2bit.64`: `[ref_seq_len:i64 | count[5]:i64 | CP_OCC[] | sa_ms_byte[]:i8 | sa_ls_word[]:u32
@@ -1120,6 +1196,7 @@ fn split_sa_sample(v: i64) -> (u32, u8) {
 ///   in `0..=3`, length exactly `2 * l_pac` and even. Indices into it are 2L-space POSITIONS. A
 ///   code >= 4 here would be counted into no histogram bucket and would silently desynchronize
 ///   `count[]` from the BWT.
+#[cfg(not(feature = "capsa"))]
 fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
     // ---- Step A: suffix array ----------------------------------------------------------------
     // `two_l` = 2L, the number of real bases (no sentinel). `sa` maps ROW -> 2L-space POSITION:
@@ -1131,42 +1208,7 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
                        // producer below can size `sa_samples`. `N = 2L+1` is odd, so `(N>>3)*8 <= N-1` and no slot is wasted.
     let sa_count = (n >> 3) + 1;
 
-    // ---- Step B: count[5], the cumulative base counts ----------------------------------------
-    // count[5] = {0, #A, #A+#C, #A+#C+#G, 2L} over the 2L binary bases (parallel histogram reduce).
-    // The C builds this in `build_index` while transcoding the reference (`FMI_search.cpp:345-360`)
-    // and does the same rotate-into-cumulative shuffle. Note it counts the 2L reference, NOT the
-    // N-length BWT: the sentinel is excluded here and compensated by load_index's `+1` per entry.
-    // Because the second half is the reverse complement of the first, #A == #T and #C == #G exactly.
-    // `hist[c]` is the raw occurrence count of base code `c` in the 2L reference (not cumulative).
-    // The fold/reduce pair keeps a private 4-slot histogram per rayon chunk, then sums them.
-    let hist = bref
-        .par_iter()
-        .fold(
-            || [0i64; 4],
-            |mut h, &c| {
-                h[c as usize] += 1;
-                h
-            },
-        )
-        .reduce(
-            || [0i64; 4],
-            |mut a, b| {
-                for k in 0..4 {
-                    a[k] += b[k];
-                }
-                a
-            },
-        );
-    // `count[c]` = number of bases strictly less than `c`, i.e. the exclusive prefix sum of `hist`
-    // with a final total. These are ROW offsets in the sorted BWT (where each base's block of rows
-    // begins), on-disk values, one less per entry than what `load_index` keeps in memory.
-    let count: [i64; 5] = [
-        0,
-        hist[0],
-        hist[0] + hist[1],
-        hist[0] + hist[1] + hist[2],
-        two_l as i64,
-    ];
+    let count = fm_base_counts(&bref);
 
     // ---- Step C: the BWT, the sentinel row, and the sampled SA (streaming-capable) -------------
     // These three are the ONLY consumers of the suffix array. `build_bwt_and_samples` produces all of
@@ -1174,9 +1216,7 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
     // where row `i` ends with the character PRECEDING suffix `sa[i]` and `sa[i]==0` has no predecessor,
     // mirroring `FMI_search.cpp:170-199`); `sentinel_index`, the unique ROW whose suffix starts at
     // position 0; and the samples `sa[8k]`. The default array backend materializes the full SA and
-    // fills these in parallel; the `capsa` streaming backend fills them row-by-row from CaPS-SA's
-    // external-memory emit callback, so the 8-byte-per-row SA is never resident (only `bwt`, at 1
-    // byte/row). Both backends produce byte-identical output (a suffix array is UNIQUE). `bwt` is
+    // fills these in parallel. `bwt` is
     // indexed by ROW (length N); out-of-range tail rows keep `DUMMY_CHAR` (6), the C's aligned-buffer
     // padding, which the checkpoint loop below substitutes for rows past the end.
     let FmParts {
@@ -1300,6 +1340,41 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "capsa")]
+    fn streamed_suffix_sample_keeps_high_coordinate_bits() {
+        let mut high = 0;
+        let mut low = [0; 4];
+        store_sa_sample(&mut high, &mut low, 0x01_2345_6789);
+        assert_eq!(high, 0x01);
+        assert_eq!(low, [0x89, 0x67, 0x45, 0x23]);
+    }
+
+    #[test]
+    #[cfg(all(feature = "capsa", unix))]
+    fn checkpoint_stage_has_no_group_or_other_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let stage = checkpoint_staging_dir(parent.path()).unwrap();
+        let mode = stage.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "capsa")]
+    fn failed_checkpoint_publication_removes_staged_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("ref.bwt.2bit.64");
+        std::fs::create_dir(&destination).unwrap();
+        let existing = destination.join("existing");
+        std::fs::write(&existing, b"preserve").unwrap();
+
+        assert!(write_fm_index(&destination, vec![0, 1, 2, 3]).is_err());
+        assert_eq!(std::fs::read(existing).unwrap(), b"preserve");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     /// A rebuild replaces each file with a new inode, so a running `mem` that mmapped the old .pac
     /// keeps reading the old bytes instead of a truncated file (SIGBUS).
