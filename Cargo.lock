@@ -209,7 +209,9 @@ dependencies = [
  "rammap-core",
  "rayon",
  "rust-htslib",
+ "rustix",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]
