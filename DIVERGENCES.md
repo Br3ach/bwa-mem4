@@ -16,6 +16,14 @@ Suivi de la traine de parite. Chaque entree : champ concerne, cause, statut, pla
   MEM4 sort en 1 sans record dans les cinq cas. Les controles bien etiquetes et sans etiquette
   sortent en 0 et emettent les deux mates dans les deux outils et les deux modes.
 
+- **Sortie BAM/CRAM vers le FASTA de `--reference` : refus avant ouverture. ACCEPTE
+  (2026-12-11).** MEM4 refuse une sortie locale qui designe le meme fichier que la reference,
+  y compris par lien dur ou symbolique. Pour le CRAM, la comparaison vise aussi le FASTA
+  indique par `file:///`, `file://localhost/`, un `.fai` ou `FASTA##idx##FAI`. Une sortie
+  distincte reste autorisee. Mesure : bwa-mem2 v2.3 ne propose pas `--reference` ni cette sortie
+  BAM/CRAM. Avec son `mem -o` SAM, les trois cas (meme chemin, lien dur, lien symbolique) sortent
+  en 0 et remplacent le FASTA indexe par du SAM.
+
 - **Mode `--meth` : l'oracle est bwa-mem3 0.18, pas bwa-mem2.** bwa-mem2 n'a pas de mode
   methylation. Parite octet a octet avec bwa-mem3 0.18 via `scripts/meth_oracle_diff.sh` ; les
   ecarts restants (hors jeu de test) sont listes dans `docs/meth-mode.md`.
