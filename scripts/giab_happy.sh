@@ -27,7 +27,7 @@
 # Optional:
 #   REGION=chr21     restrict calling and scoring to one contig (the CI-sized mode)
 #   THREADS=8        default: all cores
-#   OUT=work/happy   output directory
+#   OUT=work/happy-run   new output directory (must not exist; default: unique work/happy_* path)
 #   MEM4=...         path to the bwa-mem4 binary (default target/release/bwa-mem4)
 #   ORACLE=bwa-mem2  the oracle to compare against, on PATH or as a path
 #
@@ -44,12 +44,19 @@ cd "$(dirname "$0")/.."
 : "${TRUTH_VCF:?set TRUTH_VCF to the GIAB benchmark VCF}"
 : "${TRUTH_BED:?set TRUTH_BED to the GIAB confident-regions BED}"
 THREADS="${THREADS:-$( (nproc 2>/dev/null || sysctl -n hw.ncpu) )}"
-OUT="${OUT:-work/happy}"
+OUT="${OUT:-work/happy_$(date +%Y%m%d_%H%M%S)-$$}"
 MEM4="${MEM4:-target/release/bwa-mem4}"
 ORACLE="${ORACLE:-bwa-mem2}"
 REGION="${REGION:-}"
 
-mkdir -p "$OUT"
+command -v -- "$ORACLE" > /dev/null || { echo "oracle ($ORACLE) not found" >&2; exit 1; }
+
+# Claim the run directory before creating artifacts. Only one invocation can use this path.
+mkdir -p -- "$(dirname -- "$OUT")"
+if ! mkdir -- "$OUT"; then
+  printf 'GIAB gate could not create %s. To retry, use a new OUT directory.\n' "$OUT" >&2
+  exit 1
+fi
 echo "== configuration =="
 echo "ref=$REF reads=$R1,$R2 threads=$THREADS region=${REGION:-whole genome} out=$OUT"
 
@@ -62,10 +69,6 @@ echo "ref=$REF reads=$R1,$R2 threads=$THREADS region=${REGION:-whole genome} out
 align() {
   local label="$1" tool="$2"; shift 2
   local bam="$OUT/$label.bam"
-  if [ -s "$bam" ]; then
-    echo "== $label: reusing $bam =="
-    return
-  fi
   echo "== $label: aligning =="
   # Piped straight into `samtools sort`: writing the SAM out and reading it back would double the
   # I/O for no benefit, and on a 30x genome that is hundreds of gigabytes.
@@ -82,10 +85,6 @@ align() {
 call() {
   local label="$1"
   local bam="$OUT/$label.bam" vcf="$OUT/$label.vcf.gz"
-  if [ -s "$vcf" ]; then
-    echo "== $label: reusing $vcf =="
-    return
-  fi
   echo "== $label: calling =="
   # `-a AD` because the scorers want allele depths; `-Ou` between the two so the intermediate BCF is
   # never serialised to text.
@@ -106,15 +105,12 @@ score() {
   local vcf="$OUT/$label.vcf.gz"
   echo "== $label: scoring =="
   if command -v rtg > /dev/null; then
-    # The SDF is the reference in rtg's own format, built once and reused by both arms.
-    [ -d "$OUT/sdf" ] || rtg format -o "$OUT/sdf" "$REF" > /dev/null
-    rm -rf "$OUT/eval-$label"
     rtg vcfeval -b "$TRUTH_VCF" -c "$vcf" -e "$TRUTH_BED" -t "$OUT/sdf" \
       ${REGION:+--region "$REGION"} -o "$OUT/eval-$label" > /dev/null
     echo "-- $label (rtg vcfeval) --"
     cat "$OUT/eval-$label/summary.txt"
   elif command -v hap.py > /dev/null; then
-    rm -rf "$OUT/eval-$label"; mkdir -p "$OUT/eval-$label"
+    mkdir "$OUT/eval-$label"
     hap.py "$TRUTH_VCF" "$vcf" -f "$TRUTH_BED" -r "$REF" \
       ${REGION:+-l "$REGION"} -o "$OUT/eval-$label/happy" > /dev/null
     echo "-- $label (hap.py) --"
@@ -127,7 +123,6 @@ score() {
   fi
 }
 
-command -v "$ORACLE" > /dev/null || [ -x "$ORACLE" ] || { echo "oracle ($ORACLE) not found" >&2; exit 1; }
 align mem4 "$MEM4"
 align oracle "$ORACLE"
 DIFFER=0
@@ -156,6 +151,10 @@ va=$(bcftools view -H "$OUT/mem4.vcf.gz" | md5sum | cut -d' ' -f1)
 vb=$(bcftools view -H "$OUT/oracle.vcf.gz" | md5sum | cut -d' ' -f1)
 if [ "$va" = "$vb" ]; then echo "VCF records identical ($va)"; else echo "VCF records DIFFER: mem4=$va oracle=$vb"; DIFFER=1; fi
 
+# Build one SDF from this run's reference and share it across both RTG scores.
+if command -v rtg > /dev/null; then
+  rtg format -o "$OUT/sdf" "$REF" > /dev/null
+fi
 score mem4
 score oracle
 
