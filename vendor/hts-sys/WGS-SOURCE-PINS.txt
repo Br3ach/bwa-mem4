@@ -1,4 +1,4 @@
-Br3ach/htslib b5bb73377c667a4c2e116e689cc1bde4a29e13e8
+Br3ach/htslib a7fae89caaf97906744ab1ee3dc21546901c1b08
 samtools/htscodecs b9fc194f772e45bb0a1f44b08cbf8697a1384bae
 Based on crates.io hts-sys 2.2.1. Bindings are generated from the pinned headers.
 crates.io hts-sys 2.2.1 checksum fc7e68eb880b02c80cfb41e8dc7904062a3ea7e27b7c4556e88d648dd2f038da
