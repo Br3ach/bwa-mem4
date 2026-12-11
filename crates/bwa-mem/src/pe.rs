@@ -3549,9 +3549,11 @@ pub fn mem_sam_pe_with_caps<W: Write>(
             .filter(|_| proper)
             .and_then(|n| n.matching(regions, [&h0, &h1]));
         for (i, aln) in [&mut h0, &mut h1].into_iter().enumerate() {
-            if let Some(single) = crate::alt_lift::replacement_mapq_bound(caps[i], regions[i], aln)
+            let paired_cap = paired_bound.map(|q| q[i]);
+            if let Some(cap) =
+                crate::alt_lift::replacement_mapq_bound(caps[i], regions[i], aln, paired_cap)
             {
-                aln.mapq = aln.mapq.min(paired_bound.map_or(single, |q| q[i]));
+                aln.mapq = aln.mapq.min(cap);
             }
         }
         // ---- The ALT hit, if this end has one worth reporting (`bwamem_pair.cpp:496`) --

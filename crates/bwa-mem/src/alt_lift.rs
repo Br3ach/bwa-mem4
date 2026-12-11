@@ -743,7 +743,7 @@ pub struct ReplacementMapq {
     native: MemAlnReg,
     cigar: Vec<u32>,
     pos: i64,
-    cap: u32,
+    single_end_cap: Option<u32>,
 }
 
 pub(crate) fn same_span(a: &MemAlnReg, b: &MemAlnReg) -> bool {
@@ -758,20 +758,21 @@ pub fn cap_replacement_mapq(
     aln: &crate::cigar::MemAln,
     mapq: u32,
 ) -> u32 {
-    replacement_mapq_bound(caps, region, aln).map_or(mapq, |cap| mapq.min(cap))
+    replacement_mapq_bound(caps, region, aln, None).map_or(mapq, |cap| mapq.min(cap))
 }
 
 pub(crate) fn replacement_mapq_bound(
     caps: &[ReplacementMapq],
     region: &MemAlnReg,
     aln: &crate::cigar::MemAln,
+    paired_cap: Option<u32>,
 ) -> Option<u32> {
     if region.alt_bw == 0 {
         return None;
     }
     caps.iter()
         .filter(|c| same_span(&c.native, region) && c.pos == aln.pos && c.cigar == aln.cigar)
-        .map(|c| c.cap)
+        .filter_map(|c| paired_cap.or(c.single_end_cap))
         .min()
 }
 
@@ -802,16 +803,15 @@ pub fn project_read_with_mapq(
     let mut mapq_caps = Vec::new();
     if original.iter().any(was_replaced) {
         crate::primary::mem_mark_primary_se(opt, &mut original, mark_id);
-        for native in original
-            .into_iter()
-            .filter(|r| r.secondary < 0 && was_replaced(r))
-        {
+        for native in original.into_iter().filter(was_replaced) {
             let aln = crate::cigar::reg2aln(fm, bns, opt, codes.len() as i32, codes, &native);
+            // Native pairing can promote this region even when it is secondary on its own.
+            let single_end_cap = (native.secondary < 0).then_some(aln.mapq);
             mapq_caps.push(ReplacementMapq {
                 native,
                 cigar: aln.cigar.clone(),
                 pos: aln.pos,
-                cap: aln.mapq,
+                single_end_cap,
             });
         }
     }

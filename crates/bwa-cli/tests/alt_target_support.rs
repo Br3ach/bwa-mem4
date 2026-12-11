@@ -251,6 +251,36 @@ fn exact_replacement_preserves_native_pair_confidence() {
 
 #[test]
 fn exact_replacement_caps_proper_pair_mapq() {
+    let reference = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/alt_replacement_mapq/paired_cap.fa");
+    check_proper_pair_cap(&reference, false);
+}
+
+#[test]
+fn exact_replacement_caps_mate_promoted_native_mapq() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/alt_replacement_mapq");
+    let original = std::fs::read_to_string(fixtures.join("paired_cap.fa"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let (others, q) = original.split_once("\n>Q\n").unwrap();
+    let read = std::fs::read_to_string(fixtures.join("r1.fq")).unwrap();
+    let read = read.lines().nth(1).unwrap().as_bytes();
+    let mut q = q.as_bytes().to_vec();
+    assert_ne!(q[323], read[23]);
+    // Q is now better for R1 alone. Its slightly weaker P hit wins only with the mate.
+    q[323] = read[23];
+    let reference = dir.path().join("mate-promoted.fa");
+    std::fs::write(
+        &reference,
+        format!("{others}\n>Q\n{}", std::str::from_utf8(&q).unwrap()),
+    )
+    .unwrap();
+    check_proper_pair_cap(&reference, true);
+}
+
+fn check_proper_pair_cap(reference: &Path, mate_promoted: bool) {
     let dir = tempfile::tempdir().unwrap();
     let fixtures =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/alt_replacement_mapq");
@@ -259,7 +289,7 @@ fn exact_replacement_caps_proper_pair_mapq() {
         "index".as_ref(),
         "-p".as_ref(),
         prefix.as_os_str(),
-        fixtures.join("paired_cap.fa").as_os_str(),
+        reference.as_os_str(),
     ]);
     assert!(
         index.status.success(),
@@ -273,7 +303,7 @@ fn exact_replacement_caps_proper_pair_mapq() {
     .unwrap();
     let r1 = fixtures.join("r1.fq");
     let r2 = fixtures.join("r2.fq");
-    let align = |mode: Option<&str>| {
+    let align = |mode: Option<&str>, paired: bool| {
         let mut args: Vec<&std::ffi::OsStr> = ["mem", "-t", "1", "-S", "-I", "419,30,550,300"]
             .into_iter()
             .map(std::ffi::OsStr::new)
@@ -281,18 +311,35 @@ fn exact_replacement_caps_proper_pair_mapq() {
         if let Some(mode) = mode {
             args.extend(["--alt-project", mode].map(std::ffi::OsStr::new));
         }
-        args.extend([prefix.as_os_str(), r1.as_os_str(), r2.as_os_str()]);
+        args.extend([prefix.as_os_str(), r1.as_os_str()]);
+        if paired {
+            args.push(r2.as_os_str());
+        }
         run(&args)
     };
 
-    // P and Q have identical R1 windows. The uniquely placed R2 supports P and gives R1 MAPQ 40.
-    let off = align(None);
+    // P and Q provide competing R1 hits. The uniquely placed R2 supports P and gives R1 MAPQ 40.
+    if mate_promoted {
+        let single = align(None, false);
+        assert_eq!(
+            &records(&single)[0][2..6],
+            &[&b"Q"[..], b"301", b"4", b"150M"]
+        );
+        for mode in ["keep-alt", "primary"] {
+            let projected = align(Some(mode), false);
+            assert_eq!(
+                &records(&projected)[0][2..6],
+                &[&b"P"[..], b"1051", b"60", b"150M"]
+            );
+        }
+    }
+    let off = align(None, true);
     let off = records(&off);
     let native_r1 = off.iter().find(|r| r[1] == b"99").unwrap();
     let native_r2 = off.iter().find(|r| r[1] == b"147").unwrap();
     assert_eq!(&native_r1[2..6], &[&b"P"[..], b"1051", b"40", b"150M"]);
     for mode in ["keep-alt", "primary"] {
-        let output = align(Some(mode));
+        let output = align(Some(mode), true);
         let got = records(&output);
         assert_eq!(got.len(), 2);
         assert_eq!(&got[0][1..9], &native_r1[1..9]);
