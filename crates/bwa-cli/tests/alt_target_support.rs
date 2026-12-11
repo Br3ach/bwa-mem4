@@ -181,3 +181,123 @@ fn score_zero_is_rejected_but_score_one_is_accepted() {
         }
     }
 }
+
+#[test]
+fn exact_replacement_preserves_native_pair_confidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = |name| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/alt_replacement_mapq")
+            .join(name)
+    };
+    let prefix = dir.path().join("idx");
+    let index = run(&[
+        "index".as_ref(),
+        "-p".as_ref(),
+        prefix.as_os_str(),
+        fixture("ref.fa").as_os_str(),
+    ]);
+    assert!(
+        index.status.success(),
+        "{}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+    std::fs::write(
+        dir.path().join("idx.alt"),
+        b"F\t0\tP\t1001\t60\t300M\t*\t0\t0\t*\t*\n",
+    )
+    .unwrap();
+    let read = fixture("r1.fq");
+    let mate = fixture("r2.fq");
+    let align = |switches: &[&str], paired| {
+        let mut args: Vec<&std::ffi::OsStr> = ["mem", "-t", "1", "-S", "-I", "419,30,550,300"]
+            .iter()
+            .chain(switches)
+            .map(|&s| std::ffi::OsStr::new(s))
+            .collect();
+        args.extend([prefix.as_os_str(), read.as_os_str()]);
+        if paired {
+            args.push(mate.as_os_str());
+        }
+        run(&args)
+    };
+
+    let single = align(&[], false);
+    let native = records(&single);
+    assert_eq!(&native[0][2..6], &[&b"P"[..], b"1051", b"21", b"150M"]);
+    let paired = align(&[], true);
+    let uncapped = records(&paired);
+    assert_eq!(&uncapped[0][2..6], &[&b"P"[..], b"1051", b"60", b"150M"]);
+    assert_eq!(uncapped[0][1], b"99");
+
+    for mode in ["keep-alt", "primary"] {
+        let output = align(&["--alt-project", mode], true);
+        let got = records(&output);
+        assert_eq!(got[0][4], b"60");
+        assert_eq!(&got[0][1..4], &uncapped[0][1..4]);
+        assert_eq!(&got[0][5..9], &uncapped[0][5..9]);
+        assert!(got[0].contains(&&b"NM:i:18"[..]));
+        assert!(got[0].contains(&&b"AS:i:150"[..]));
+        assert!(got[0].contains(&&b"XL:Z:F"[..]));
+        assert!(got
+            .iter()
+            .any(|r| r[1] == b"147" && r[2] == b"P" && r[3] == b"1321" && r[5] == b"150M"));
+        let fallback = align(&["--alt-project", mode, "-P"], true);
+        assert_eq!(records(&fallback)[0][4], b"21");
+        let single_projection = align(&["--alt-project", mode], false);
+        assert_eq!(records(&single_projection)[0][4], b"21");
+    }
+}
+
+#[test]
+fn exact_replacement_caps_proper_pair_mapq() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/alt_replacement_mapq");
+    let prefix = dir.path().join("idx");
+    let index = run(&[
+        "index".as_ref(),
+        "-p".as_ref(),
+        prefix.as_os_str(),
+        fixtures.join("paired_cap.fa").as_os_str(),
+    ]);
+    assert!(
+        index.status.success(),
+        "{}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+    std::fs::write(
+        dir.path().join("idx.alt"),
+        b"F\t0\tP\t1001\t60\t300M\t*\t0\t0\t*\t*\n",
+    )
+    .unwrap();
+    let r1 = fixtures.join("r1.fq");
+    let r2 = fixtures.join("r2.fq");
+    let align = |mode: Option<&str>| {
+        let mut args: Vec<&std::ffi::OsStr> = ["mem", "-t", "1", "-S", "-I", "419,30,550,300"]
+            .into_iter()
+            .map(std::ffi::OsStr::new)
+            .collect();
+        if let Some(mode) = mode {
+            args.extend(["--alt-project", mode].map(std::ffi::OsStr::new));
+        }
+        args.extend([prefix.as_os_str(), r1.as_os_str(), r2.as_os_str()]);
+        run(&args)
+    };
+
+    // P and Q have identical R1 windows. The uniquely placed R2 supports P and gives R1 MAPQ 40.
+    let off = align(None);
+    let off = records(&off);
+    let native_r1 = off.iter().find(|r| r[1] == b"99").unwrap();
+    let native_r2 = off.iter().find(|r| r[1] == b"147").unwrap();
+    assert_eq!(&native_r1[2..6], &[&b"P"[..], b"1051", b"40", b"150M"]);
+    for mode in ["keep-alt", "primary"] {
+        let output = align(Some(mode));
+        let got = records(&output);
+        assert_eq!(got.len(), 2);
+        assert_eq!(&got[0][1..9], &native_r1[1..9]);
+        assert!(got[0].contains(&&b"XL:Z:F"[..]));
+        assert!(got[0].contains(&&b"AS:i:150"[..]));
+        assert_eq!(&got[1], native_r2);
+    }
+}

@@ -732,6 +732,92 @@ pub fn project_read(
     Some(oa_string(fm, bns, opt, codes, &oa))
 }
 
+/// Confidence bounds for exact native alignments discarded by projection.
+#[derive(Default)]
+pub struct ProjectedRead {
+    pub oa: Option<Vec<u8>>,
+    pub mapq_caps: Vec<ReplacementMapq>,
+}
+
+pub struct ReplacementMapq {
+    native: MemAlnReg,
+    cigar: Vec<u32>,
+    pos: i64,
+    cap: u32,
+}
+
+pub(crate) fn same_span(a: &MemAlnReg, b: &MemAlnReg) -> bool {
+    // The doubled reference coordinates also encode the strand.
+    (a.rid, a.rb, a.re, a.qb, a.qe) == (b.rid, b.rb, b.re, b.qb, b.qe)
+}
+
+/// Bound the final MAPQ without altering the alignment or the scores used by pairing.
+pub fn cap_replacement_mapq(
+    caps: &[ReplacementMapq],
+    region: &MemAlnReg,
+    aln: &crate::cigar::MemAln,
+    mapq: u32,
+) -> u32 {
+    replacement_mapq_bound(caps, region, aln).map_or(mapq, |cap| mapq.min(cap))
+}
+
+pub(crate) fn replacement_mapq_bound(
+    caps: &[ReplacementMapq],
+    region: &MemAlnReg,
+    aln: &crate::cigar::MemAln,
+) -> Option<u32> {
+    if region.alt_bw == 0 {
+        return None;
+    }
+    caps.iter()
+        .filter(|c| same_span(&c.native, region) && c.pos == aln.pos && c.cigar == aln.cigar)
+        .map(|c| c.cap)
+        .min()
+}
+
+/// Project a read and preserve its independently discovered primary confidence for emission.
+/// `mark_id` is the same tie-breaking salt as the ordinary primary marking for this end.
+pub fn project_read_with_mapq(
+    fm: &FmIndex,
+    bns: &BntSeq,
+    opt: &MemOpt,
+    codes: &[u8],
+    regs: &mut Vec<MemAlnReg>,
+    mark_id: u64,
+) -> ProjectedRead {
+    let mut original = if regs.iter().any(|r| r.is_alt) && regs.iter().any(|r| !r.is_alt) {
+        regs.clone()
+    } else {
+        Vec::new()
+    };
+    let oa = project_read(fm, bns, opt, codes, regs);
+    let was_replaced = |native: &MemAlnReg| {
+        !native.is_alt
+            && native.alt_bw == 0
+            && regs
+                .iter()
+                .any(|r| r.alt_bw != 0 && same_span(r, native) && replaces(opt, r, native))
+            && !regs.iter().any(|r| r.alt_bw == 0 && same_span(r, native))
+    };
+    let mut mapq_caps = Vec::new();
+    if original.iter().any(was_replaced) {
+        crate::primary::mem_mark_primary_se(opt, &mut original, mark_id);
+        for native in original
+            .into_iter()
+            .filter(|r| r.secondary < 0 && was_replaced(r))
+        {
+            let aln = crate::cigar::reg2aln(fm, bns, opt, codes.len() as i32, codes, &native);
+            mapq_caps.push(ReplacementMapq {
+                native,
+                cigar: aln.cigar.clone(),
+                pos: aln.pos,
+                cap: aln.mapq,
+            });
+        }
+    }
+    ProjectedRead { oa, mapq_caps }
+}
+
 /// `mem_aln_oa_string`: `RNAME,POS,strand,CIGAR,MAPQ,NM;` of `reg` on its ALT contig.
 pub fn oa_string(
     fm: &FmIndex,
