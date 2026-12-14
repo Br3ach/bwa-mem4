@@ -4,6 +4,10 @@ Suivi de la traine de parite. Chaque entree : champ concerne, cause, statut, pla
 
 ## Acceptees (par conception)
 
+- **`index --no-capsa-memoization` (compilation avec CaPS-SA uniquement).** Cette option,
+  absente de bwa-mem2, desactive le cache des longs prefixes communs pour reduire la memoire
+  utilisee pendant la fusion. Le format et le contenu de l'index restent inchanges.
+
 - **Reads apparies : refus du meme fichier et des numeros de mate incompatibles. ACCEPTE (#152/#153).**
   Avec deux fichiers, MEM4 refuse deux chemins vers le meme fichier ordinaire ou le meme FIFO
   Unix, y compris via l'entree standard sur Unix. Avec deux fichiers ou en mode `-p`, il refuse

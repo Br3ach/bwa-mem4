@@ -58,6 +58,18 @@ pub struct IndexArgs {
     pub force: bool,
 }
 
+/// CLI-only switches stay separate so embedders can keep constructing IndexArgs.
+#[derive(Args)]
+pub struct IndexCli {
+    #[command(flatten)]
+    args: IndexArgs,
+    /// Disable CaPS-SA's bounded cache of long sequence matches, enabled by default
+    /// to speed up indexing of repetitive references.
+    #[cfg(feature = "capsa")]
+    #[arg(long = "no-capsa-memoization", action = clap::ArgAction::SetFalse)]
+    capsa_memoization: bool,
+}
+
 /// Build the index and report elapsed time on stderr.
 ///
 /// One-shot and expensive: indexing a human genome takes minutes and tens of GB, but is done once
@@ -79,6 +91,16 @@ pub struct IndexArgs {
 /// unwritable directory, malformed input) propagate unchanged; a failure can leave partially
 /// written side files behind.
 pub fn run(args: IndexArgs) -> anyhow::Result<()> {
+    run_cli(IndexCli {
+        args,
+        #[cfg(feature = "capsa")]
+        capsa_memoization: false,
+    })
+}
+
+/// Run the index command with its CLI-specific options.
+pub fn run_cli(cli: IndexCli) -> anyhow::Result<()> {
+    let args = &cli.args;
     // Wall-clock origin for the one stderr progress line below. Not used for anything else.
     let t0 = Instant::now();
     // Defaulting the prefix to the FASTA path is bwa's behaviour, not just a convenience: it is
@@ -109,6 +131,8 @@ pub fn run(args: IndexArgs) -> anyhow::Result<()> {
         })?;
     }
     let mut reservation = bwa_index::build::IndexBuildReservation::acquire(&prefix)?;
+    #[cfg(feature = "capsa")]
+    reservation.set_capsa_memoization(cli.capsa_memoization);
     let alt = relocated_alt(&args.fasta, reservation.requested_prefix(), args.meth)?;
     let publish_alt = || match alt {
         Some((source, destination)) => copy_alt(&source, &destination),
