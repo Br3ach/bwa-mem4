@@ -378,6 +378,7 @@ pub fn build_index_parts(
 
 fn build_index_parts_reserved(
     fasta: &Path,
+    capsa_memoization: bool,
     prefix: &Path,
     unpacked: bool,
     fm_index: bool,
@@ -533,7 +534,7 @@ fn build_index_parts_reserved(
     }
 
     // 5. Build and write the FM-index (.bwt.2bit.64).
-    write_fm_index(&sibling(prefix, "bwt.2bit.64"), bref)?;
+    write_fm_index(&sibling(prefix, "bwt.2bit.64"), bref, capsa_memoization)?;
 
     Ok(())
 }
@@ -573,6 +574,7 @@ pub struct IndexBuildReservation {
     meth: PrefixReservation,
     successor: Option<PrefixReservation>,
     started: bool,
+    capsa_memoization: bool,
 }
 
 struct PrefixReservation {
@@ -674,12 +676,19 @@ impl IndexBuildReservation {
             meth,
             successor,
             started: false,
+            capsa_memoization: false,
         })
     }
 
     /// The absolute spelling of the prefix passed to [`Self::acquire`].
     pub fn requested_prefix(&self) -> &Path {
         &self.requested
+    }
+
+    /// Enable or disable geometric LCP memoization for all FM indexes in this build.
+    #[cfg(feature = "capsa")]
+    pub fn set_capsa_memoization(&mut self, enabled: bool) {
+        self.capsa_memoization = enabled;
     }
 
     /// Build at the requested prefix while its related reservations remain held.
@@ -691,7 +700,14 @@ impl IndexBuildReservation {
         before_write: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<()> {
         self.start_once()?;
-        build_index_parts_reserved(fasta, &self.requested, unpacked, fm_index, before_write)
+        build_index_parts_reserved(
+            fasta,
+            self.capsa_memoization,
+            &self.requested,
+            unpacked,
+            fm_index,
+            before_write,
+        )
     }
 
     fn start_once(&mut self) -> Result<()> {
@@ -732,9 +748,23 @@ impl IndexBuildReservation {
         }
         let meth_fasta = sibling(&seed.prefix, "fa");
         refuse_existing_output(&meth_fasta)?;
-        build_index_parts_reserved(fasta, &self.requested, false, !meth_only, before_write)?;
+        build_index_parts_reserved(
+            fasta,
+            self.capsa_memoization,
+            &self.requested,
+            false,
+            !meth_only,
+            before_write,
+        )?;
         write_meth_fasta(fasta, &meth_fasta)?;
-        build_index_parts_reserved(&meth_fasta, &seed.prefix, false, true, || Ok(()))?;
+        build_index_parts_reserved(
+            &meth_fasta,
+            self.capsa_memoization,
+            &seed.prefix,
+            false,
+            true,
+            || Ok(()),
+        )?;
         if !keep_meth_fasta {
             std::fs::remove_file(meth_fasta)?;
         }
@@ -1348,7 +1378,7 @@ fn pack_rows(
 ///   in `0..=3`, length exactly `2 * l_pac` and even. Indices into it are 2L-space POSITIONS. A
 ///   code >= 4 here would be counted into no histogram bucket and would silently desynchronize
 ///   `count[]` from the BWT.
-fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
+fn write_fm_index(path: &Path, bref: Vec<u8>, capsa_memoization: bool) -> Result<()> {
     // ---- Step A: suffix array ----------------------------------------------------------------
     // `two_l` = 2L, the number of real bases (no sentinel). `sa` maps ROW -> 2L-space POSITION:
     // `sa[row]` is where the suffix ranked `row`-th starts. `n` = N = 2L+1 is the ROW count, one
@@ -1396,7 +1426,7 @@ fn write_fm_index(path: &Path, bref: Vec<u8>) -> Result<()> {
         two_l as i64,
     ];
 
-    write_fm_body(path, bref, n, sa_count, count)
+    write_fm_body(path, bref, n, sa_count, count, capsa_memoization)
 }
 
 /// Steps C-F of [`write_fm_index`] for the array backends: the suffix array is built whole, then
@@ -1408,6 +1438,7 @@ fn write_fm_body(
     n: usize,
     sa_count: usize,
     count: [i64; 5],
+    _capsa_memoization: bool,
 ) -> Result<()> {
     // ---- Step C: the BWT, the sentinel row, and the sampled SA -------------------------------
     // These three are the ONLY consumers of the suffix array. `build_bwt_and_samples` produces all of
@@ -1553,6 +1584,7 @@ fn write_fm_body(
     n: usize,
     sa_count: usize,
     count: [i64; 5],
+    capsa_memoization: bool,
 ) -> Result<()> {
     let directory = path
         .parent()
@@ -1566,7 +1598,14 @@ fn write_fm_body(
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
     let staged = builder.tempfile_in(directory)?;
-    stream_fm_file(staged.as_file().try_clone()?, &bref, n, sa_count, count)?;
+    stream_fm_file(
+        staged.as_file().try_clone()?,
+        &bref,
+        n,
+        sa_count,
+        count,
+        capsa_memoization,
+    )?;
     staged
         .persist_noclobber(path)
         .map_err(|error| error.error)?;
@@ -1581,6 +1620,7 @@ fn stream_fm_file(
     n: usize,
     sa_count: usize,
     count: [i64; 5],
+    capsa_memoization: bool,
 ) -> Result<()> {
     let two_l = bref.len();
     assert!(two_l > 0, "reference must be non-empty");
@@ -1646,7 +1686,11 @@ fn stream_fm_file(
     // Row 0 is the empty suffix, `sa[0] = 2L`, which `build_ext_mem` (no sentinel) never emits:
     // its `k`-th call carries `sa[k + 1]`.
     push(two_l as u64)?;
-    caps_sa::build_ext_mem(bref, &caps_sa::ExtMemOpts::default(), &mut push)?;
+    let mut opts = caps_sa::ExtMemOpts::default();
+    if capsa_memoization {
+        opts = opts.lcp_memoization(caps_sa::LcpMemoizationPolicy::geometric());
+    }
+    caps_sa::build_ext_mem(bref, &opts, &mut push)?;
     assert_eq!(
         row,
         n,
@@ -1687,7 +1731,7 @@ mod tests {
         let bytes = b">x\nACGTACGT\n";
         std::fs::write(&fasta, bytes).unwrap();
         std::fs::hard_link(&fasta, &old_tmp).unwrap();
-        write_fm_index(&bwt, vec![0, 1, 2, 3, 0, 1, 2, 3]).unwrap();
+        write_fm_index(&bwt, vec![0, 1, 2, 3, 0, 1, 2, 3], false).unwrap();
         assert_eq!(std::fs::read(&fasta).unwrap(), bytes);
         assert_eq!(std::fs::read(&old_tmp).unwrap(), bytes);
         assert_ne!(std::fs::read(&bwt).unwrap(), bytes);
@@ -1699,7 +1743,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bwt = dir.path().join("index.bwt.2bit.64");
         std::fs::write(&bwt, b"keep").unwrap();
-        assert!(write_fm_index(&bwt, vec![0, 1, 2, 3, 0, 1, 2, 3]).is_err());
+        assert!(write_fm_index(&bwt, vec![0, 1, 2, 3, 0, 1, 2, 3], false).is_err());
         assert_eq!(std::fs::read(&bwt).unwrap(), b"keep");
     }
 

@@ -29,6 +29,11 @@ pub struct IndexArgs {
     /// `.ann`, `.amb`, `.bwt.2bit.64` and `.0123`, and `<prefix>` is what `mem` is then given.
     #[arg(short = 'p')]
     pub prefix: Option<PathBuf>,
+    /// Disable CaPS-SA's bounded cache of long sequence matches. The cache is enabled by
+    /// default to speed up indexing of repetitive references.
+    #[cfg(feature = "capsa")]
+    #[arg(long = "no-capsa-memoization", action = clap::ArgAction::SetFalse)]
+    pub capsa_memoization: bool,
     // NOT a bwa flag and OFF by default, deliberately. bwa's five files are an FM-index; the
     // long-read path (`mem -x pacbio|pbref|ont2d`) is served by rammap, which needs a MINIMIZER
     // index instead and cannot read bwa's. Building it here means a long-read run does not pay for
@@ -109,6 +114,8 @@ pub fn run(args: IndexArgs) -> anyhow::Result<()> {
         })?;
     }
     let mut reservation = bwa_index::build::IndexBuildReservation::acquire(&prefix)?;
+    #[cfg(feature = "capsa")]
+    reservation.set_capsa_memoization(args.capsa_memoization);
     let alt = relocated_alt(&args.fasta, reservation.requested_prefix(), args.meth)?;
     let publish_alt = || match alt {
         Some((source, destination)) => copy_alt(&source, &destination),
@@ -403,6 +410,8 @@ mod tests {
             meth_only: false,
             keep_meth_fasta: false,
             force: true,
+            #[cfg(feature = "capsa")]
+            capsa_memoization: true,
         };
         run(make_args()).unwrap();
         let before: Vec<_> = all_outputs(&prefix)
@@ -439,6 +448,8 @@ mod tests {
             meth_only: false,
             keep_meth_fasta: false,
             force: false,
+            #[cfg(feature = "capsa")]
+            capsa_memoization: true,
         })
         .unwrap_err()
         .to_string();
@@ -472,6 +483,8 @@ mod tests {
                 meth_only: false,
                 keep_meth_fasta: false,
                 force: false,
+                #[cfg(feature = "capsa")]
+                capsa_memoization: true,
             })
             .unwrap_err()
             .to_string();
@@ -508,6 +521,8 @@ mod tests {
             meth_only: false,
             keep_meth_fasta: false,
             force: false,
+            #[cfg(feature = "capsa")]
+            capsa_memoization: true,
         })
         .unwrap();
 
@@ -561,6 +576,8 @@ mod tests {
                 meth_only: false,
                 keep_meth_fasta: false,
                 force: false,
+                #[cfg(feature = "capsa")]
+                capsa_memoization: true,
             })
             .unwrap();
             assert!(sibling(&prefix, "bwt.2bit.64").exists());
@@ -587,6 +604,8 @@ mod tests {
             meth_only: false,
             keep_meth_fasta: false,
             force: false,
+            #[cfg(feature = "capsa")]
+            capsa_memoization: true,
         };
         assert!(run(args())
             .unwrap_err()
@@ -646,6 +665,8 @@ mod tests {
             meth_only: false,
             keep_meth_fasta: false,
             force: false,
+            #[cfg(feature = "capsa")]
+            capsa_memoization: true,
         };
         assert!(run(IndexArgs {
             mmi: vec!["invalid".into()],
@@ -687,6 +708,8 @@ mod tests {
             meth_only: false,
             keep_meth_fasta: false,
             force: false,
+            #[cfg(feature = "capsa")]
+            capsa_memoization: true,
         })
         .unwrap();
 
