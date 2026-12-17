@@ -379,7 +379,7 @@ dependencies = [
 [[package]]
 name = "caps-sa"
 version = "0.7.0"
-source = "git+https://github.com/Br3ach/caps-sa?rev=3e6c8c506aaad929a89069c57365f0cc2cc56248#3e6c8c506aaad929a89069c57365f0cc2cc56248"
+source = "git+https://github.com/Br3ach/caps-sa?rev=a5340767c3e747c91adeeda0ff1b68410d794e15#a5340767c3e747c91adeeda0ff1b68410d794e15"
 dependencies = [
  "rayon",
  "tempfile",
